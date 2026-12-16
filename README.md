@@ -1,4 +1,4 @@
-# Drongo (`drongo`)
+# Drongo
 
 <img src="docs/figures/drongo_logo.png" align="right" width="165" alt="Drongo logo" />
 
