@@ -1,0 +1,98 @@
+//! `drongo-core`: Core zero-BAM chromatin profiling engine (fragments, bedGraph, BigWig,
+//! internal enriched-window FRiP & chromatin QC, spike-in/microbial/vector screen,
+//! cell-line authentication, DNA sex dosage, 18-locus STR, DNA CNV/ecDNA, variants,
+//! native WASP ASCA/ASB, cohort-merge, and compare).
+
+#![deny(unsafe_code)]
+
+pub mod ann;
+pub mod asca;
+pub mod bgzf;
+pub mod bigwig;
+pub mod chromatin_qc;
+pub mod cnv;
+pub mod compare;
+pub mod fingerprint;
+pub mod microbial;
+pub mod pipeline;
+pub mod str_profiler;
+pub mod tracks;
+pub mod variants;
+pub mod vector_cassettes;
+
+pub use ann::{
+    bind_ann_to_didx, build_lann_from_files, AnnBinding, AnnDbKind, BuildDbConfig, BuildDbStats,
+    CellLineGenotype, MmapAnn,
+};
+pub use asca::{
+    benjamini_hochberg, call_asca, wasp_verify_paired, wasp_verify_single, write_asca_tsv_gz,
+    AscaConfig, AscaReport, AscaSnpCall,
+};
+pub use chromatin_qc::{ChromatinQcReport, EnrichedWindow, InsertSizeQc};
+pub use cnv::{
+    builtin_masked_locus_label, call_dna_cnv, write_cnv_reports, CnvArmCall, CnvConfig, CnvReport,
+    CnvSegmentCall, CnvState, FocalCnvCall,
+};
+pub use compare::{run_compare, CompareConfig, CompareSummary};
+pub use fingerprint::{
+    authenticate_sample, infer_dna_sex, run_cohort_merge, write_fingerprint_tsv,
+    write_fp_sites_tsv_gz, CohortMergeStats, DnaSexQcReport, FingerprintConfig, FingerprintStatus,
+    SampleFingerprintReport, SiteObsEvent, TrackedSiteCounts, TrackedSiteIndex,
+};
+pub use microbial::{
+    summarize_microbial, write_microbial_tsv, MicrobialAccum, MicrobialQcReport,
+    MicrobialScreenIndex, SpikeInSpecies,
+};
+pub use pipeline::{run_profile, ProfileConfig, ProfileOutputs};
+pub use str_profiler::{
+    call_str_genotypes, match_against_str_db, run_str_merge, write_str_tsv, StrAccum,
+    StrProfileReport, StrProfilerIndex,
+};
+pub use tracks::{SignalMode, TrackNormMode};
+pub use variants::{
+    betabinom_variant_qual, call_accessible_variants, collect_paired_var_obs,
+    collect_single_var_obs, fisher_exact_2x2, write_variant_outputs, VarObsEvent, VarObsKind,
+    VariantCall, VariantCallConfig, VariantPileup, VariantTargetIndex,
+};
+
+use std::path::PathBuf;
+use thiserror::Error;
+
+pub type Result<T> = std::result::Result<T, DrongoError>;
+
+#[derive(Debug, Error)]
+pub enum DrongoError {
+    #[error("index error: {0}")]
+    Index(#[from] drongo_index::IndexError),
+
+    #[error("alignment error: {0}")]
+    Align(#[from] drongo_align::AlignError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("I/O error at {path}: {source}")]
+    IoPath {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("invalid annotation database: {0}")]
+    InvalidAnn(String),
+
+    #[error("invalid parameter: {0}")]
+    InvalidParam(String),
+
+    #[error("parse error: {0}")]
+    Parse(String),
+}
+
+impl DrongoError {
+    pub fn io_path(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::IoPath {
+            path: path.into(),
+            source,
+        }
+    }
+}

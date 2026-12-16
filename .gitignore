@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.didx
+*.lann
+*.sann
+*.bw
+*.bedGraph.gz
+*.fragments.bed.gz
+*.fragments.bed.gz.tbi
+/bench/
+/refs/
+.DS_Store

@@ -1,0 +1,25 @@
+[package]
+name = "drongo-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories = ["science::bioinformatics"]
+readme = "../../README.md"
+description = "Whole-genome memory-mapped .didx v1 minimizer index, 2-bit genome store, TSS/blacklist/CNV-bin/STR metadata, and low-RAM partitioned builder for Drongo"
+
+[dependencies]
+bytemuck.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

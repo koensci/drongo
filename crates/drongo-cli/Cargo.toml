@@ -1,0 +1,26 @@
+[package]
+name = "drongo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories = ["science::bioinformatics", "command-line-utilities"]
+readme = "../../README.md"
+description = "Pure-Rust, zero-BAM, single-pass genomic profiler and sample authenticator for ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, and low-pass DNA"
+
+[[bin]]
+name = "drongo"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+drongo-align = { version = "0.1.0", path = "../drongo-align" }
+drongo-core = { version = "0.1.0", path = "../drongo-core" }
+drongo-index = { version = "0.1.0", path = "../drongo-index" }
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,698 @@
+//! `drongo`: Pure-Rust, zero-BAM, single-pass genomic profiler and sample authenticator
+//! for ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, and low-pass DNA.
+
+#![deny(unsafe_code)]
+
+use clap::{Parser, Subcommand};
+use drongo_align::{AssayPreset, Tn5ShiftMode, UmiMode};
+use drongo_core::{
+    bind_ann_to_didx, build_lann_from_files, run_cohort_merge, run_compare, run_profile,
+    run_str_merge, BuildDbConfig, CompareConfig, DrongoError, MmapAnn, ProfileConfig, SignalMode,
+    TrackNormMode,
+};
+use drongo_index::{build_didx_from_files, IndexBuildConfig, MmapDidx};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(
+    name = "drongo",
+    version,
+    about = "Pure-Rust, zero-BAM, single-pass chromatin genomic profiler and sample authenticator"
+)]
+struct Cli {
+    /// Number of worker threads (default: all available logical CPUs).
+    #[arg(short = 't', long = "threads", global = true)]
+    threads: Option<usize>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Build a memory-mapped whole-genome `.didx v1` minimizer index from FASTA + optional GTF/blacklist.
+    Index {
+        /// Reference genome FASTA (plain or `.fa.gz`).
+        #[arg(long = "fasta")]
+        fasta: PathBuf,
+        /// Optional GTF2.2 annotation (extracts TSS sites for ENCODE TSS enrichment QC).
+        #[arg(long = "gtf")]
+        gtf: Option<PathBuf>,
+        /// Optional blacklist BED (ENCODE v2 / custom 0-based half-open intervals).
+        #[arg(long = "blacklist")]
+        blacklist: Option<PathBuf>,
+        /// Output `.didx` path.
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Minimizer k-mer size (odd, 5..=21, default 17).
+        #[arg(short = 'k', long = "k", default_value_t = 17)]
+        k: usize,
+        /// Minimizer window size (default 10; 8 enables 8-wide SWAR).
+        #[arg(short = 'w', long = "w", default_value_t = 10)]
+        w: usize,
+        /// Maximum postings retained per minimizer (default 500).
+        #[arg(long = "max-occ", default_value_t = 500)]
+        max_occ: u16,
+        /// Optional spike-in genome(s) as `<label>=<fasta>` (repeatable, e.g. `--spikein ecoli=ecoli.fa --spikein dm6=dm6.fa`).
+        #[arg(long = "spikein")]
+        spikein: Vec<String>,
+        /// Optional contig name prefix(es) in `--fasta` to tag as spike-in (repeatable, e.g. `--spikein-prefix dm6_`).
+        #[arg(long = "spikein-prefix")]
+        spikein_prefix: Vec<String>,
+    },
+
+    /// Inspect a `.didx v1` index and optionally verify full per-section CRC32 integrity.
+    InspectIndex {
+        /// Path to `.didx` file.
+        #[arg(short = 'x', long = "index")]
+        index: PathBuf,
+        /// Verify full per-section CRC32 checksums.
+        #[arg(long = "verify-crc", default_value_t = false)]
+        verify_crc: bool,
+    },
+
+    /// Single-pass zero-BAM chromatin profiling directly from paired-end or single-end FASTQs.
+    Profile {
+        /// Path to `.didx v1` whole-genome index.
+        #[arg(short = 'x', long = "index")]
+        index: PathBuf,
+        /// R1 (or SE, or interleaved PE) FASTQ(s): plain, `.gz`, comma-separated lanes, or `-` stdin.
+        #[arg(short = '1', long = "r1")]
+        r1: PathBuf,
+        /// Optional R2 paired-end FASTQ(s).
+        #[arg(short = '2', long = "r2")]
+        r2: Option<PathBuf>,
+        /// Treat `-1` as interleaved paired-end FASTQ (`R1, R2, R1, R2, ...`).
+        #[arg(long = "interleaved", conflicts_with = "r2")]
+        interleaved: bool,
+        /// Output file prefix (writes `.fragments.bed.gz`, `.chromatin_qc.tsv`, `.qc.tsv`, optional `.bedGraph.gz`/`.bw`).
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Optional sample name (defaults to `-o` basename).
+        #[arg(long = "sample-name")]
+        sample_name: Option<String>,
+        /// Assay preset (`atac`, `cutrun`, `cuttag`, `chip`, `wgs`; default `atac`).
+        #[arg(long = "assay", default_value = "atac")]
+        assay: String,
+        /// Override Tn5 shift mode (`classical`, `symmetric`, `none`; defaults from `--assay`).
+        #[arg(long = "tn5-shift")]
+        tn5_shift: Option<String>,
+        /// Optional external peaks BED (`LanceOtron`/`MACS3`/`SEACR`) for FRiP & scoped variant/ASCA calling.
+        #[arg(long = "peaks")]
+        peaks: Option<PathBuf>,
+        /// Override minimum MAPQ for nuclear fragment retention (defaults from `--assay`: 30 for ATAC/ChIP, 20 for CUT&RUN/CUT&Tag/WGS).
+        #[arg(long = "min-mapq")]
+        min_mapq: Option<u8>,
+        /// Override minimum trimmed read length in bp (defaults from `--assay`: 30 for ATAC, 25 otherwise).
+        #[arg(long = "min-read-len")]
+        min_read_len: Option<usize>,
+        /// Override maximum concordant fragment insert size in bp (defaults from `--assay`).
+        #[arg(long = "max-insert")]
+        max_insert: Option<u32>,
+        /// Disable PCR/optical duplicate collapsing.
+        #[arg(long = "no-dedup", default_value_t = false)]
+        no_dedup: bool,
+        /// Disable Wave-0 3'-adapter, NovaSeq poly-G, and PE dovetail trimming.
+        #[arg(long = "no-adapter-trim", default_value_t = false)]
+        no_adapter_trim: bool,
+        /// UMI barcode extraction mode (`none`, `colon`, `underscore`, `tag`, `auto`).
+        #[arg(long = "umi-mode", default_value = "none")]
+        umi_mode: String,
+        /// Retain `chrM` fragments in nuclear outputs (by default `chrM` is aligned competitively, counted in QC, and excluded).
+        #[arg(long = "keep-chrm", default_value_t = false)]
+        keep_chrm: bool,
+        /// Skip writing `.fragments.bed.gz`.
+        #[arg(long = "no-fragments", default_value_t = false)]
+        no_fragments: bool,
+        /// Emit gzipped 4-column `.bedGraph.gz` coverage track (`SEACR`-ready).
+        #[arg(long = "emit-bedgraph", default_value_t = false)]
+        emit_bedgraph: bool,
+        /// Emit UCSC BigWig v4 `.bw` coverage track (`LanceOtron` / `IGV`-ready).
+        #[arg(long = "emit-bigwig", default_value_t = false)]
+        emit_bigwig: bool,
+        /// Coverage track signal mode (`fragment` or `cutsite`; default `fragment`).
+        #[arg(long = "signal-mode", default_value = "fragment")]
+        signal_mode: String,
+        /// Override coverage track normalization (`cpm`, `spikein`, `raw`, `auto`; defaults from `--assay`: `auto` for CUT&RUN/CUT&Tag, `cpm` otherwise).
+        #[arg(long = "track-norm")]
+        track_norm: Option<String>,
+        /// Spike-in species selection (`auto`, `none`, or species label like `ecoli`, `yeast`, `dm6`; default `auto`).
+        #[arg(long = "spikein-species", default_value = "auto")]
+        spikein_species: String,
+        /// Minimum unique spike-in fragments required to apply spike-in track scaling (default `500`).
+        #[arg(long = "min-spikein-reads", default_value_t = 500)]
+        min_spikein_reads: u64,
+        /// Optional Loris `.lann` or Spurfowl `.sann` annotation DB (enables DepMap cell-line auth, microbial/viral/k-mer spike-in QC, and Loris-compatible `.fp_sites.tsv.gz`).
+        #[arg(long = "db")]
+        db: Option<PathBuf>,
+        /// Minimum depth at a fingerprint SNP for DepMap authentication (default `3`; auto-relaxes to `1` on shallow CUT&RUN).
+        #[arg(long = "fp-min-dp", default_value_t = 3)]
+        fp_min_dp: u32,
+        /// Skip writing 18-locus forensic `.str.tsv`.
+        #[arg(long = "no-str", default_value_t = false)]
+        no_str: bool,
+        /// Skip DNA CNV / LOH / HomDel / ecDNA HMM calling (`.cnv.*.tsv`).
+        #[arg(long = "no-cnv", default_value_t = false)]
+        no_cnv: bool,
+        /// Skip accessible-region SNV / indel / regulatory hotspot calling (`.variants.{tsv,vcf}.gz`).
+        #[arg(long = "no-variants", default_value_t = false)]
+        no_variants: bool,
+        /// Disable native WASP allele-flip verification on tracked het SNPs (`.asca.snps.tsv.gz`).
+        #[arg(long = "no-wasp", default_value_t = false)]
+        no_wasp: bool,
+    },
+
+    /// Build a Loris-compatible `.lann v1` annotation database (gnomAD + DepMap genotypes + microbial/spike-in/vector k-mers).
+    BuildDb {
+        /// Output `.lann` path.
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Optional human reference FASTA for human k-mer subtraction (automatically skips chrEBV).
+        #[arg(long = "fasta")]
+        fasta: Option<PathBuf>,
+        /// Optional gnomAD population SNP TSV/VCF (plain or `.gz`).
+        #[arg(long = "gnomad")]
+        gnomad: Option<PathBuf>,
+        /// Optional fingerprint SNP coordinates TSV (`Chrom Pos Ref Alt [MAF]`).
+        #[arg(long = "fp-snps")]
+        fp_snps: Option<PathBuf>,
+        /// Optional DepMap/CCLE cell-line genotype matrix TSV (`Chrom Pos Ref Alt Model1 Model2 ...`).
+        #[arg(long = "cell-lines")]
+        cell_lines: Option<PathBuf>,
+        /// Optional DepMap `Model.csv` / TSV metadata (`ModelID`, `CellLineName`, `PatientID`, `OncotreeLineage`).
+        #[arg(long = "model-meta")]
+        model_meta: Option<PathBuf>,
+        /// Optional microbial / viral / spike-in / vector TSV manifest (`Name Category Accession FastaPath`).
+        #[arg(long = "microbial-manifest")]
+        microbial_manifest: Option<PathBuf>,
+        /// Microbial k-mer length (`15..=25`, default `25`).
+        #[arg(long = "microbial-k", default_value_t = 25)]
+        microbial_k: u8,
+        /// Microbial k-mer stride shift (`0=100%, 2=25%, 3=12.5%`; default `2`).
+        #[arg(long = "microbial-stride", default_value_t = 2)]
+        microbial_stride: u8,
+    },
+
+    /// Inspect a `.lann v1` or `.sann v1` annotation DB and optionally verify REF-base binding against a `.didx` index.
+    InspectDb {
+        /// Path to `.lann` or `.sann` annotation DB.
+        #[arg(long = "db")]
+        db: PathBuf,
+        /// Optional `.didx` index for chromosome binding and REF-base verification.
+        #[arg(short = 'x', long = "index")]
+        index: Option<PathBuf>,
+    },
+
+    /// Pool spanning-read STR histograms across multiple `.str.tsv` libraries (e.g. IgG + HA + ATAC) and re-call diploid/mixture genotypes.
+    StrMerge {
+        /// Path to `.didx v1` index (provides STR locus metadata).
+        #[arg(short = 'x', long = "index")]
+        index: PathBuf,
+        /// Input `.str.tsv` files to pool.
+        #[arg(long = "inputs", num_args = 1.., required = true)]
+        inputs: Vec<PathBuf>,
+        /// Output pooled `.str.tsv` path.
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Optional sample name (defaults to `-o` stem).
+        #[arg(long = "sample-name")]
+        sample_name: Option<String>,
+        /// Optional Cellosaurus/ATCC STR reference TSV for Tanabe similarity matching.
+        #[arg(long = "str-db")]
+        str_db: Option<PathBuf>,
+    },
+
+    /// Merge Drongo chromatin profiles AND Loris RNA-seq profiles into a unified cross-assay donor kinship matrix and cohort summary.
+    CohortMerge {
+        /// Input directories or `.fp_sites.tsv.gz` files / prefixes (supports mixing Drongo ATAC/CUT&RUN/ChIP and Loris RNA-seq!).
+        #[arg(long = "inputs", num_args = 1.., required = true)]
+        inputs: Vec<PathBuf>,
+        /// Output prefix (writes `.cohort_kinship.tsv` and `.cohort_summary.tsv`).
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Minimum depth at a shared fingerprint SNP for pairwise kinship (default `5`; use `1`–`3` for ultra-shallow CUT&RUN IgG).
+        #[arg(long = "kinship-min-dp", default_value_t = 5)]
+        kinship_min_dp: u32,
+    },
+
+    /// Paired Case-vs-Control chromatin comparison (same-donor check, differential variants/CNV/ASCA, and spike-in/CPM signal shift).
+    Compare {
+        /// Case `drongo profile` output prefix (e.g. treatment / drug-resistant / tumor).
+        #[arg(long = "case")]
+        case: PathBuf,
+        /// Control `drongo profile` output prefix (e.g. vehicle / parental / matched normal).
+        #[arg(long = "control")]
+        control: PathBuf,
+        /// Output prefix (writes `.compare_{summary,variants,cnv,asca}.tsv` and `.compare_signal.tsv.gz`).
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Optional consensus peaks BED (`LanceOtron`/`MACS3`/`SEACR`) for spike-in/CPM signal shift testing.
+        #[arg(long = "peaks")]
+        peaks: Option<PathBuf>,
+        /// Minimum depth at shared fingerprint SNPs for same-donor verification (default `5`).
+        #[arg(long = "kinship-min-dp", default_value_t = 5)]
+        kinship_min_dp: u32,
+        /// Minimum control depth to classify a case-only variant as `Acquired` vs. `Control_Inaccessible` (default `10`).
+        #[arg(long = "min-control-dp", default_value_t = 10)]
+        min_control_dp: u32,
+    },
+}
+
+fn run(cli: Cli) -> drongo_core::Result<()> {
+    if let Some(t) = cli.threads {
+        if t > 0 {
+            let _ = rayon::ThreadPoolBuilder::new().num_threads(t).build_global();
+        }
+    }
+
+    match cli.command {
+        Commands::Index {
+            fasta,
+            gtf,
+            blacklist,
+            out,
+            k,
+            w,
+            max_occ,
+            spikein,
+            spikein_prefix,
+        } => {
+            let t0 = Instant::now();
+            let mut spikein_fastas = Vec::with_capacity(spikein.len());
+            for spec in spikein {
+                let Some((lbl, path_s)) = spec.split_once('=') else {
+                    return Err(DrongoError::InvalidParam(format!(
+                        "invalid --spikein '{spec}' (expected <label>=<fasta_path>, e.g. ecoli=ecoli.fa)"
+                    )));
+                };
+                let lbl = lbl.trim();
+                let path_s = path_s.trim();
+                if lbl.is_empty() || path_s.is_empty() {
+                    return Err(DrongoError::InvalidParam(format!(
+                        "invalid --spikein '{spec}' (empty label or path)"
+                    )));
+                }
+                spikein_fastas.push((lbl.to_owned(), PathBuf::from(path_s)));
+            }
+            let spikein_prefixes: Vec<String> = spikein_prefix
+                .into_iter()
+                .flat_map(|s| {
+                    s.split(',')
+                        .map(|p| p.trim().to_owned())
+                        .filter(|p| !p.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let cfg = IndexBuildConfig {
+                minimizer_k: k,
+                minimizer_w: w,
+                max_occ,
+                spikein_fastas,
+                spikein_prefixes,
+                ..IndexBuildConfig::default()
+            };
+            let stats = build_didx_from_files(
+                &fasta,
+                gtf.as_deref(),
+                blacklist.as_deref(),
+                &out,
+                &cfg,
+            )?;
+            println!(
+                "Built .didx v1 in {:.2}s: {} ({:.2} MB) | k={} w={} B={} ({:?}) | chroms={} bases={} keys={} (singletons={}) postings={} tss={} blacklist={} bins25k={} strs={} hotspots={}",
+                t0.elapsed().as_secs_f64(),
+                out.display(),
+                (stats.file_size_bytes as f64) / (1024.0 * 1024.0),
+                k,
+                w,
+                stats.min_bucket_bits,
+                stats.key_lo_width,
+                stats.num_chroms,
+                stats.total_genome_bases,
+                stats.num_min_keys,
+                stats.num_singleton_keys,
+                stats.num_min_postings,
+                stats.num_tss,
+                stats.num_blacklist,
+                stats.num_cnv_bins_25k,
+                stats.num_str_loci,
+                stats.num_reg_hotspots,
+            );
+            Ok(())
+        }
+
+        Commands::InspectIndex { index, verify_crc } => {
+            let didx = MmapDidx::open(&index)?;
+            if verify_crc {
+                didx.verify_section_crcs()?;
+            }
+            let h = didx.header();
+            println!(
+                "Drongo .didx v{} ({:.2} MB) | k={} w={} B={} hash_bits={} max_occ={} | chroms={} bases={} keys={} postings={} tss={} blacklist={} bins100k={} bins25k={} strs={} hotspots={}",
+                h.format_version,
+                (didx.file_size_bytes() as f64) / (1024.0 * 1024.0),
+                h.minimizer_k,
+                h.minimizer_w,
+                h.min_bucket_bits,
+                h.hash_bits,
+                h.max_occ,
+                h.num_chroms,
+                h.total_genome_bases,
+                h.num_min_keys,
+                h.num_min_postings,
+                h.num_tss,
+                h.num_blacklist,
+                h.num_cnv_bins_100k,
+                h.num_cnv_bins_25k,
+                h.num_str_loci,
+                h.num_reg_hotspots,
+            );
+            Ok(())
+        }
+
+        Commands::Profile {
+            index,
+            r1,
+            r2,
+            interleaved,
+            out,
+            sample_name,
+            assay,
+            tn5_shift,
+            peaks,
+            min_mapq,
+            min_read_len,
+            max_insert,
+            no_dedup,
+            no_adapter_trim,
+            umi_mode,
+            keep_chrm,
+            no_fragments,
+            emit_bedgraph,
+            emit_bigwig,
+            signal_mode,
+            track_norm,
+            spikein_species,
+            min_spikein_reads,
+            db,
+            fp_min_dp,
+            no_str,
+            no_cnv,
+            no_variants,
+            no_wasp,
+        } => {
+            let assay_preset = AssayPreset::parse(&assay).ok_or_else(|| {
+                DrongoError::InvalidParam(format!(
+                    "invalid --assay '{assay}' (expected atac|cutrun|cuttag|chip|wgs)"
+                ))
+            })?;
+            let tn5_mode = match tn5_shift {
+                Some(ref s) => Tn5ShiftMode::parse(s).ok_or_else(|| {
+                    DrongoError::InvalidParam(format!(
+                        "invalid --tn5-shift '{s}' (expected classical|symmetric|none)"
+                    ))
+                })?,
+                None => Tn5ShiftMode::for_assay(assay_preset),
+            };
+            let umi = UmiMode::parse(&umi_mode).ok_or_else(|| {
+                DrongoError::InvalidParam(format!(
+                    "invalid --umi-mode '{umi_mode}' (expected none|colon|underscore|tag|auto)"
+                ))
+            })?;
+            let sig_mode = SignalMode::parse(&signal_mode).ok_or_else(|| {
+                DrongoError::InvalidParam(format!(
+                    "invalid --signal-mode '{signal_mode}' (expected fragment|cutsite)"
+                ))
+            })?;
+            let norm_override = match track_norm {
+                Some(ref s) => Some(TrackNormMode::parse(s).ok_or_else(|| {
+                    DrongoError::InvalidParam(format!(
+                        "invalid --track-norm '{s}' (expected cpm|spikein|raw|auto)"
+                    ))
+                })?),
+                None => None,
+            };
+
+            let didx = MmapDidx::open(&index)?;
+            let mut cfg = ProfileConfig::for_assay(r1, r2, out, assay_preset);
+            if let Some(sn) = sample_name.filter(|s| !s.trim().is_empty()) {
+                cfg.sample_name = sn;
+            }
+            cfg.interleaved = interleaved;
+            cfg.tn5_mode = tn5_mode;
+            cfg.umi_mode = umi;
+            cfg.enable_dedup = !no_dedup;
+            cfg.enable_adapter_trim = !no_adapter_trim;
+            cfg.keep_chrm = keep_chrm;
+            if let Some(mq) = min_mapq {
+                cfg.min_mapq = mq;
+            }
+            if let Some(mrl) = min_read_len {
+                cfg.align.min_read_len = mrl;
+            }
+            if let Some(mi) = max_insert {
+                cfg.align.max_insert_size = mi;
+            }
+            cfg.emit_fragments = !no_fragments;
+            cfg.emit_bedgraph = emit_bedgraph;
+            cfg.emit_bigwig = emit_bigwig;
+            cfg.signal_mode = sig_mode;
+            if let Some(nm) = norm_override {
+                cfg.track_norm = nm;
+            }
+            cfg.spikein_species = spikein_species;
+            cfg.min_spikein_reads = min_spikein_reads;
+            cfg.ann_db = db;
+            cfg.fp_min_dp = fp_min_dp;
+            cfg.emit_str = !no_str;
+            cfg.emit_cnv = !no_cnv;
+            cfg.emit_variants = !no_variants;
+            cfg.enable_wasp = !no_wasp;
+            cfg.peaks_bed = peaks;
+
+            let res = run_profile(&didx, &cfg)?;
+            let q = &res.qc;
+            let fp_str = res
+                .fingerprint
+                .as_ref()
+                .map(|f| {
+                    let top = f
+                        .top_matches
+                        .first()
+                        .map(|m| format!("{}(LOD={:.1})", m.name, m.lod_score))
+                        .unwrap_or_else(|| "None".to_owned());
+                    format!(" | FP={} top={}", f.status.as_str(), top)
+                })
+                .unwrap_or_default();
+            let sp_str = if q.spikein_unique_reads > 0 {
+                format!(
+                    " | spikein={}({})",
+                    q.spikein_species, q.spikein_unique_reads
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "Drongo {} ({}) done in {:.2}s | pairs={} conc={:.1}% chrM={:.2}% | uniq_frags={} NRF={:.3} PBC1={:.3} | med_ins={}bp NFR={:.2} TSS={:.2} FRiP={:.3} (win={}) | sex={}{}{}",
+                q.sample_name,
+                q.assay.as_str(),
+                q.elapsed_secs,
+                q.total_read_pairs,
+                if q.total_read_pairs > 0 {
+                    100.0 * (q.concordant_pairs as f64) / (q.total_read_pairs as f64)
+                } else {
+                    0.0
+                },
+                q.chrm_pct,
+                q.complexity.distinct_fragments,
+                q.complexity.nrf,
+                q.complexity.pbc1,
+                q.insert_qc.median_bp,
+                q.insert_qc.nfr_frac,
+                q.tss_enrichment,
+                q.internal_window_frip,
+                q.internal_windows_count,
+                res.sex_qc.inferred_sex,
+                fp_str,
+                sp_str,
+            );
+            Ok(())
+        }
+
+        Commands::BuildDb {
+            out,
+            fasta,
+            gnomad,
+            fp_snps,
+            cell_lines,
+            model_meta,
+            microbial_manifest,
+            microbial_k,
+            microbial_stride,
+        } => {
+            let t0 = Instant::now();
+            let cfg = BuildDbConfig {
+                fasta_path: fasta,
+                gnomad_path: gnomad,
+                fp_snps_path: fp_snps,
+                cell_lines_gt_path: cell_lines,
+                cell_lines_meta_path: model_meta,
+                microbial_manifest_path: microbial_manifest,
+                microbial_k,
+                microbial_stride_shift: microbial_stride,
+                ..BuildDbConfig::default()
+            };
+            let stats = build_lann_from_files(&out, &cfg)?;
+            println!(
+                "Built .lann v1 in {:.2}s: {} ({:.2} MB) | chroms={} gnomad={} fp_snps={} cell_lines={} taxa={} kmers={} (human_sub={})",
+                t0.elapsed().as_secs_f64(),
+                out.display(),
+                (stats.file_size_bytes as f64) / (1024.0 * 1024.0),
+                stats.num_chroms,
+                stats.num_gnomad_snps,
+                stats.num_fp_snps,
+                stats.num_cell_lines,
+                stats.num_microbial_taxa,
+                stats.num_microbial_kmers,
+                stats.num_microbial_subtracted_human,
+            );
+            Ok(())
+        }
+
+        Commands::InspectDb { db, index } => {
+            let ann = MmapAnn::open(&db)?;
+            println!(
+                "Annotation DB {:?} ({:.2} MB) | chroms={} gnomad={} fp_snps={} cell_lines={} taxa={} kmers={} (k={}, stride_shift={})",
+                ann.kind(),
+                (ann.file_size_bytes() as f64) / (1024.0 * 1024.0),
+                ann.chrom_names().len(),
+                ann.gnomad_snps().len(),
+                ann.fp_snps().len(),
+                ann.cell_lines().len(),
+                ann.microbial_taxa().len(),
+                ann.microbial_kmers().len(),
+                ann.microbial_k(),
+                ann.microbial_stride_shift(),
+            );
+            if let Some(idx_path) = index {
+                let didx = MmapDidx::open(&idx_path)?;
+                let b = bind_ann_to_didx(&ann, &didx)?;
+                let mapped_c = b.ann_to_didx_chrom.iter().filter(|x| x.is_some()).count();
+                println!(
+                    "Bound to .didx: chroms_matched={}/{} | ref_spotcheck={}/{} mismatched",
+                    mapped_c,
+                    b.ann_to_didx_chrom.len(),
+                    b.ref_sites_mismatched,
+                    b.ref_sites_checked
+                );
+            }
+            Ok(())
+        }
+
+        Commands::StrMerge {
+            index,
+            inputs,
+            out,
+            sample_name,
+            str_db,
+        } => {
+            let didx = MmapDidx::open(&index)?;
+            let sname = sample_name.unwrap_or_else(|| {
+                out.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("POOLED")
+                    .to_owned()
+            });
+            let (rep, matches) =
+                run_str_merge(&didx, &inputs, &out, &sname, str_db.as_deref())?;
+            println!(
+                "Pooled {} STR files -> {} | loci_called={}/{} spanning_reads={} AMEL={} multi_allelic={}",
+                inputs.len(),
+                out.display(),
+                rep.loci_called,
+                rep.calls.len(),
+                rep.total_spanning_reads,
+                rep.amel_call,
+                rep.multi_allelic_loci
+            );
+            for (i, m) in matches.iter().take(5).enumerate() {
+                println!(
+                    "  STR match #{}: {} | Tanabe={:.1}% (loci={})",
+                    i + 1,
+                    m.cell_line,
+                    m.tanabe_score * 100.0,
+                    m.loci_compared
+                );
+            }
+            Ok(())
+        }
+
+        Commands::CohortMerge {
+            inputs,
+            out,
+            kinship_min_dp,
+        } => {
+            let stats = run_cohort_merge(&inputs, &out, kinship_min_dp)?;
+            println!(
+                "Merged {} samples ({} pairs, min_dp={}) -> {}.cohort_{{kinship,summary}}.tsv | same_donor={} related_or_contam={} distinct={}",
+                stats.num_samples,
+                stats.num_pairs,
+                kinship_min_dp,
+                out.display(),
+                stats.same_donor_pairs,
+                stats.related_or_contam_pairs,
+                stats.distinct_pairs,
+            );
+            Ok(())
+        }
+
+        Commands::Compare {
+            case,
+            control,
+            out,
+            peaks,
+            kinship_min_dp,
+            min_control_dp,
+        } => {
+            let mut cfg = CompareConfig::new(case, control, out.clone());
+            cfg.peaks_bed = peaks;
+            cfg.kinship_min_dp = kinship_min_dp;
+            cfg.min_control_dp = min_control_dp;
+            let s = run_compare(&cfg)?;
+            println!(
+                "Compared {} vs {} -> {}.compare_* | kinship={} (conc={:.3}, opp_hom={:.3}, n={}) | vars(acq={}, exp={}, lost={}, shared={}) | acq_cnv_arms={} | sig_dASCA={} | signal[{}](tested={}, gained={}, lost={})",
+                s.case_name,
+                s.control_name,
+                out.display(),
+                s.kinship_relationship,
+                s.kinship_concordance,
+                s.kinship_opp_hom_rate,
+                s.kinship_shared_sites,
+                s.acquired_variants,
+                s.expanded_variants,
+                s.lost_variants,
+                s.shared_variants,
+                s.acquired_cnv_arms,
+                s.sig_delta_asca,
+                s.signal_norm_mode,
+                s.signal_regions_tested,
+                s.signal_regions_gained,
+                s.signal_regions_lost,
+            );
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

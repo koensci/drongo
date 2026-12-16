@@ -1,0 +1,28 @@
+[package]
+name = "drongo-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories = ["science::bioinformatics"]
+readme = "../../README.md"
+description = "Core zero-BAM chromatin profiling engine (fragments, bedGraph, BigWig, FRiP/QC, spike-in/microbial/vector screen, fingerprinting, sex dosage, 18-locus STR, DNA CNV/ecDNA, variants, WASP ASCA/ASB) for Drongo"
+
+[dependencies]
+bytemuck.workspace = true
+crc32fast.workspace = true
+drongo-align = { version = "0.1.0", path = "../drongo-align" }
+drongo-index = { version = "0.1.0", path = "../drongo-index" }
+flate2.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+statrs.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
