@@ -207,6 +207,7 @@ fn extract_mate_var_obs(
     is_f1r2: bool,
     mapq: u8,
     min_bq: u8,
+    ref_buf: &mut Vec<u8>,
     out: &mut Vec<VarObsEvent>,
 ) {
     if aln.mismatches == 0 && aln.indels == 0 {
@@ -219,13 +220,12 @@ fn extract_mate_var_obs(
         return;
     }
 
-    let mut ref_buf = Vec::with_capacity(aln.ref_len as usize + 16);
     let ref_end = aln.end_0based().min(chrom_len);
     didx.unpack_chrom_seq_into(
         aln.chrom_id,
         aln.pos_0based,
         ref_end.saturating_sub(aln.pos_0based) as usize,
-        &mut ref_buf,
+        ref_buf,
     );
 
     let mut qpos: usize = 0;
@@ -420,9 +420,10 @@ fn left_normalize_del(didx: &MmapDidx, chrom_id: u32, mut anchor_pos: u32, del_l
     anchor_pos
 }
 
-/// Collect overlap-resolved variant observations for one concordant paired-end fragment.
+/// Collect overlap-resolved variant observations for one concordant paired-end fragment,
+/// reusing caller-owned `ref_buf` (zero per-read heap allocations).
 #[allow(clippy::too_many_arguments)]
-pub fn collect_paired_var_obs(
+pub fn collect_paired_var_obs_with_buf(
     didx: &MmapDidx,
     target_idx: &VariantTargetIndex,
     frag_local_idx: u32,
@@ -434,6 +435,7 @@ pub fn collect_paired_var_obs(
     q2: &[u8],
     pair_mapq: u8,
     is_f1r2: bool,
+    ref_buf: &mut Vec<u8>,
     out: &mut Vec<VarObsEvent>,
 ) {
     if r1.mismatches == 0 && r1.indels == 0 && r2.mismatches == 0 && r2.indels == 0 {
@@ -450,6 +452,7 @@ pub fn collect_paired_var_obs(
         is_f1r2,
         pair_mapq,
         20,
+        ref_buf,
         out,
     );
     let mid_len = out.len();
@@ -463,6 +466,7 @@ pub fn collect_paired_var_obs(
         is_f1r2,
         pair_mapq,
         20,
+        ref_buf,
         out,
     );
 
@@ -481,8 +485,8 @@ pub fn collect_paired_var_obs(
 
     if out.len() > start_len && (has_overlap || (mid_len > start_len && out.len() > mid_len)) {
         let n_ev = out.len() - start_len;
-        let mut keep = vec![true; n_ev];
-        let mut matched = vec![false; n_ev];
+        let mut keep: smallvec::SmallVec<[bool; 16]> = smallvec::smallvec![true; n_ev];
+        let mut matched: smallvec::SmallVec<[bool; 16]> = smallvec::smallvec![false; n_ev];
         for i in start_len..mid_len {
             for j in mid_len..out.len() {
                 if out[i].pos_0based == out[j].pos_0based {
@@ -528,15 +532,50 @@ pub fn collect_paired_var_obs(
     }
 }
 
-/// Collect variant observations for a single-end aligned read.
+/// Collect overlap-resolved variant observations for one concordant paired-end fragment.
 #[allow(clippy::too_many_arguments)]
-pub fn collect_single_var_obs(
+pub fn collect_paired_var_obs(
+    didx: &MmapDidx,
+    target_idx: &VariantTargetIndex,
+    frag_local_idx: u32,
+    r1: &ReadAlignment,
+    s1: &[u8],
+    q1: &[u8],
+    r2: &ReadAlignment,
+    s2: &[u8],
+    q2: &[u8],
+    pair_mapq: u8,
+    is_f1r2: bool,
+    out: &mut Vec<VarObsEvent>,
+) {
+    let mut ref_buf = Vec::new();
+    collect_paired_var_obs_with_buf(
+        didx,
+        target_idx,
+        frag_local_idx,
+        r1,
+        s1,
+        q1,
+        r2,
+        s2,
+        q2,
+        pair_mapq,
+        is_f1r2,
+        &mut ref_buf,
+        out,
+    );
+}
+
+/// Collect variant observations for a single-end aligned read using a reusable `ref_buf`.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_single_var_obs_with_buf(
     didx: &MmapDidx,
     target_idx: &VariantTargetIndex,
     frag_local_idx: u32,
     aln: &ReadAlignment,
     seq: &[u8],
     qual: &[u8],
+    ref_buf: &mut Vec<u8>,
     out: &mut Vec<VarObsEvent>,
 ) {
     extract_mate_var_obs(
@@ -549,8 +588,24 @@ pub fn collect_single_var_obs(
         !aln.is_rc,
         aln.mapq,
         20,
+        ref_buf,
         out,
     );
+}
+
+/// Collect variant observations for a single-end aligned read.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_single_var_obs(
+    didx: &MmapDidx,
+    target_idx: &VariantTargetIndex,
+    frag_local_idx: u32,
+    aln: &ReadAlignment,
+    seq: &[u8],
+    qual: &[u8],
+    out: &mut Vec<VarObsEvent>,
+) {
+    let mut ref_buf = Vec::new();
+    collect_single_var_obs_with_buf(didx, target_idx, frag_local_idx, aln, seq, qual, &mut ref_buf, out);
 }
 
 /// Compact 64-bit key for SNV singleton promotion: `(chrom_id:16 | pos:32 | ref:2 | alt:2)`.
@@ -720,6 +775,41 @@ impl VariantPileup {
     pub fn drop_singletons(&mut self) {
         self.snv_singletons.clear();
         self.snv_singletons.shrink_to_fit();
+    }
+
+    /// Return deduplicated, sorted candidate variant positions per chromosome so a streaming
+    /// pass (such as Hi-C/Micro-C dedup) can compute exact reference+alt depth without
+    /// materializing `Vec<UniqueFragment>`.
+    pub fn candidate_positions_by_chrom(&self, n_chroms: usize) -> Vec<Vec<u32>> {
+        let mut out: Vec<Vec<u32>> = vec![Vec::new(); n_chroms];
+        for &key in self.snv_promoted.keys() {
+            let (cid, pos0, _, _) = unpack_snv_key(key);
+            if (cid as usize) < n_chroms {
+                out[cid as usize].push(pos0);
+            }
+        }
+        for ikey in self.indels.keys() {
+            let (cid, pos0) = match ikey {
+                IndelKey::Ins {
+                    chrom_id,
+                    pos_0based,
+                    ..
+                }
+                | IndelKey::Del {
+                    chrom_id,
+                    pos_0based,
+                    ..
+                } => (*chrom_id, *pos_0based),
+            };
+            if (cid as usize) < n_chroms {
+                out[cid as usize].push(pos0);
+            }
+        }
+        for v in &mut out {
+            v.sort_unstable();
+            v.dedup();
+        }
+        out
     }
 }
 
@@ -962,6 +1052,56 @@ pub fn call_accessible_variants(
     window_source_label: &str,
     cfg: &VariantCallConfig,
 ) -> Vec<VariantCall> {
+    call_accessible_variants_inner(
+        didx,
+        pileup,
+        target_idx,
+        Some(frags),
+        None,
+        target_windows,
+        window_source_label,
+        cfg,
+    )
+}
+
+/// Call accessible-region SNVs, indels, and regulatory hotspots using pre-computed per-site DP
+/// tables `(sorted_pos, dp)` accumulated during a streaming dedup pass (e.g. deep Hi-C/Micro-C).
+#[allow(clippy::too_many_arguments)]
+pub fn call_accessible_variants_with_streaming_dp(
+    didx: &MmapDidx,
+    pileup: &VariantPileup,
+    target_idx: &VariantTargetIndex,
+    streaming_pos_by_chrom: &[Vec<u32>],
+    streaming_dp_by_chrom: &[Vec<u32>],
+    target_windows: &[EnrichedWindow],
+    window_source_label: &str,
+    cfg: &VariantCallConfig,
+) -> Vec<VariantCall> {
+    call_accessible_variants_inner(
+        didx,
+        pileup,
+        target_idx,
+        None,
+        Some((streaming_pos_by_chrom, streaming_dp_by_chrom)),
+        target_windows,
+        window_source_label,
+        cfg,
+    )
+}
+
+type StreamingDpTables<'a> = (&'a [Vec<u32>], &'a [Vec<u32>]);
+
+#[allow(clippy::too_many_arguments)]
+fn call_accessible_variants_inner(
+    didx: &MmapDidx,
+    pileup: &VariantPileup,
+    target_idx: &VariantTargetIndex,
+    frags_opt: Option<&[UniqueFragment]>,
+    streaming_dp_opt: Option<StreamingDpTables<'_>>,
+    target_windows: &[EnrichedWindow],
+    window_source_label: &str,
+    cfg: &VariantCallConfig,
+) -> Vec<VariantCall> {
     let chroms = didx.chroms();
     let n_chroms = chroms.len();
 
@@ -1085,19 +1225,21 @@ pub fn call_accessible_variants(
         }
     }
 
-    // Partition sorted `frags` ranges per chromosome
+    // Partition sorted `frags` ranges per chromosome (when using materialized fragments)
     let mut frag_ranges = vec![(0usize, 0usize); n_chroms];
-    let mut fi = 0;
-    while fi < frags.len() {
-        let cid = frags[fi].chrom_id as usize;
-        let mut fj = fi + 1;
-        while fj < frags.len() && frags[fj].chrom_id as usize == cid {
-            fj += 1;
+    if let Some(frags) = frags_opt {
+        let mut fi = 0;
+        while fi < frags.len() {
+            let cid = frags[fi].chrom_id as usize;
+            let mut fj = fi + 1;
+            while fj < frags.len() && frags[fj].chrom_id as usize == cid {
+                fj += 1;
+            }
+            if cid < n_chroms {
+                frag_ranges[cid] = (fi, fj);
+            }
+            fi = fj;
         }
-        if cid < n_chroms {
-            frag_ranges[cid] = (fi, fj);
-        }
-        fi = fj;
     }
 
     let mut calls = Vec::new();
@@ -1112,8 +1254,23 @@ pub fn call_accessible_variants(
         // Deduplicated sorted query positions for exact DP sweep
         let mut qpos: Vec<u32> = cands_by_chrom[cid].iter().map(|c| c.pos0()).collect();
         qpos.dedup();
-        let (fs, fe) = frag_ranges[cid];
-        let dps = compute_exact_dp_for_chrom(&frags[fs..fe], &qpos);
+        let dps: Vec<u32> = if let Some(frags) = frags_opt {
+            let (fs, fe) = frag_ranges[cid];
+            compute_exact_dp_for_chrom(&frags[fs..fe], &qpos)
+        } else if let Some((s_pos, s_dp)) = streaming_dp_opt {
+            let sp = s_pos.get(cid).map_or(&[][..], Vec::as_slice);
+            let sd = s_dp.get(cid).map_or(&[][..], Vec::as_slice);
+            qpos.iter()
+                .map(|p| {
+                    sp.binary_search(p)
+                        .ok()
+                        .and_then(|idx| sd.get(idx).copied())
+                        .unwrap_or(0)
+                })
+                .collect()
+        } else {
+            vec![0u32; qpos.len()]
+        };
         let cname = didx.get_str(chroms[cid].name).to_owned();
 
         for cand in &cands_by_chrom[cid] {

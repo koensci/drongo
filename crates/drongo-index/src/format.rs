@@ -884,32 +884,69 @@ impl MmapDidx {
         load_2bit_chunk32(self.genome_seq_2bit(), global_pos)
     }
 
+    /// Hoist all read-only `.didx` lookup table slice casts once per read/chunk.
+    #[inline]
+    pub fn lookup_view(&self) -> DidxLookupView<'_> {
+        DidxLookupView {
+            offsets: self.min_bucket_offsets(),
+            bytes: self.min_buckets_bytes(),
+            postings: self.min_postings(),
+            strands: self.min_posting_strands(),
+            key_lo_width: self.key_lo_width,
+            key_lo_bits: self.key_lo_bits,
+            key_lo_mask: self.key_lo_mask,
+        }
+    }
+
     /// Zero-copy O(1) interleaved-bucket lookup for a minimizer `hash` (2 DRAM misses for singletons).
     #[inline]
     pub fn lookup_minimizer(&self, hash: u64) -> Option<MinimizerHits<'_>> {
+        self.lookup_view().lookup_minimizer(hash)
+    }
+}
+
+/// Pre-cast zero-copy lookup view over `.didx v1` minimizer tables (avoids repeated `bytemuck`
+/// section casts inside tight per-minimizer loops, with early-exit sorted `key_lo` scan).
+#[derive(Copy, Clone)]
+pub struct DidxLookupView<'a> {
+    offsets: &'a [u32],
+    bytes: &'a [u8],
+    postings: &'a [u32],
+    strands: &'a [u64],
+    key_lo_width: KeyLoWidth,
+    key_lo_bits: u32,
+    key_lo_mask: u64,
+}
+
+impl<'a> DidxLookupView<'a> {
+    /// Zero-copy O(1) lookup with early exit on strictly ascending `key_lo` within each bucket.
+    #[inline]
+    pub fn lookup_minimizer(&self, hash: u64) -> Option<MinimizerHits<'a>> {
         let bucket = (hash >> self.key_lo_bits) as usize;
-        let offsets = self.min_bucket_offsets();
-        let s = offsets[bucket] as usize;
-        let e = offsets[bucket + 1] as usize;
+        let s = self.offsets[bucket] as usize;
+        let e = self.offsets[bucket + 1] as usize;
         if s == e {
             return None;
         }
         let target_lo = hash & self.key_lo_mask;
-        let bytes = self.min_buckets_bytes();
+        let bytes = self.bytes;
         let slot = match self.key_lo_width {
             KeyLoWidth::U8 => {
                 let t = target_lo as u8;
                 let mut found = None;
                 let mut off = s * 9;
                 for _ in s..e {
-                    if bytes[off] == t {
-                        let sl = u64::from_le_bytes(
-                            bytes[off + 1..off + 9].try_into().expect("8 bytes"),
-                        );
-                        found = Some(sl);
-                        break;
+                    let k = bytes[off];
+                    if k < t {
+                        off += 9;
+                        continue;
                     }
-                    off += 9;
+                    if k == t {
+                        found = Some(u64::from_le_bytes(
+                            bytes[off + 1..off + 9].try_into().expect("8 bytes"),
+                        ));
+                    }
+                    break;
                 }
                 found?
             }
@@ -919,14 +956,16 @@ impl MmapDidx {
                 let mut off = s * 10;
                 for _ in s..e {
                     let k = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
-                    if k == t {
-                        let sl = u64::from_le_bytes(
-                            bytes[off + 2..off + 10].try_into().expect("8 bytes"),
-                        );
-                        found = Some(sl);
-                        break;
+                    if k < t {
+                        off += 10;
+                        continue;
                     }
-                    off += 10;
+                    if k == t {
+                        found = Some(u64::from_le_bytes(
+                            bytes[off + 2..off + 10].try_into().expect("8 bytes"),
+                        ));
+                    }
+                    break;
                 }
                 found?
             }
@@ -936,14 +975,16 @@ impl MmapDidx {
                 let mut off = s * 12;
                 for _ in s..e {
                     let k = u32::from_le_bytes(bytes[off..off + 4].try_into().expect("4 bytes"));
-                    if k == t {
-                        let sl = u64::from_le_bytes(
-                            bytes[off + 4..off + 12].try_into().expect("8 bytes"),
-                        );
-                        found = Some(sl);
-                        break;
+                    if k < t {
+                        off += 12;
+                        continue;
                     }
-                    off += 12;
+                    if k == t {
+                        found = Some(u64::from_le_bytes(
+                            bytes[off + 4..off + 12].try_into().expect("8 bytes"),
+                        ));
+                    }
+                    break;
                 }
                 found?
             }
@@ -954,14 +995,149 @@ impl MmapDidx {
             Some(MinimizerHits::Inline { global_pos, is_rc })
         } else {
             let (offset, count, truncated) = unpack_multi_slot(slot);
-            let postings = self.min_postings();
-            let strands = self.min_posting_strands();
             Some(MinimizerHits::Postings {
                 offset,
-                positions: &postings[offset..offset + count],
-                strands,
+                positions: &self.postings[offset..offset + count],
+                strands: self.strands,
                 truncated,
             })
+        }
+    }
+
+    /// Branchless 3-phase batched lookup over `.didx v1` to expose memory-level parallelism (MLP)
+    /// across the 4.5 GiB bucket table:
+    /// - Phase 1: branchless bucket `(start, end)` offset loads into a fixed stack array (`[_; 32]`)
+    ///   so the OoO core issues 8–16 DRAM loads concurrently.
+    /// - Phase 2: bucket entry `key_lo` scans into stack `slots: [u64; 32]` + bitmask.
+    /// - Phase 3: unpack matched inline/posting slots into `out`.
+    #[inline]
+    pub fn lookup_batch(&self, hashes: &[u64], out: &mut [Option<MinimizerHits<'a>>]) {
+        debug_assert_eq!(hashes.len(), out.len());
+        const MAX_BATCH: usize = 32;
+        let offsets = self.offsets;
+        let bytes = self.bytes;
+        let shift = self.key_lo_bits;
+        let mask = self.key_lo_mask;
+
+        let mut base = 0usize;
+        let total = hashes.len();
+        while base < total {
+            let n = (total - base).min(MAX_BATCH);
+            let h_slice = &hashes[base..base + n];
+            let o_slice = &mut out[base..base + n];
+
+            // Phase 1: pure branchless offset loads (zero data-dependent branches -> MLP!)
+            let mut ranges = [(0u32, 0u32); MAX_BATCH];
+            let mut targets = [0u32; MAX_BATCH];
+            for i in 0..n {
+                let h = h_slice[i];
+                let b = (h >> shift) as usize;
+                ranges[i] = (offsets[b], offsets[b + 1]);
+                targets[i] = (h & mask) as u32;
+            }
+
+            // Phase 2: scan bucket entries for the whole batch into stack `slots` + `found_mask`
+            let mut slots = [0u64; MAX_BATCH];
+            let mut found_mask = 0u32;
+            match self.key_lo_width {
+                KeyLoWidth::U8 => {
+                    for i in 0..n {
+                        let (s, e) = (ranges[i].0 as usize, ranges[i].1 as usize);
+                        if s == e {
+                            continue;
+                        }
+                        let t = targets[i] as u8;
+                        let mut off = s * 9;
+                        for _ in s..e {
+                            let k = bytes[off];
+                            if k < t {
+                                off += 9;
+                                continue;
+                            }
+                            if k == t {
+                                slots[i] = u64::from_le_bytes(
+                                    bytes[off + 1..off + 9].try_into().expect("8 bytes"),
+                                );
+                                found_mask |= 1u32 << i;
+                            }
+                            break;
+                        }
+                    }
+                }
+                KeyLoWidth::U16 => {
+                    for i in 0..n {
+                        let (s, e) = (ranges[i].0 as usize, ranges[i].1 as usize);
+                        if s == e {
+                            continue;
+                        }
+                        let t = targets[i] as u16;
+                        let mut off = s * 10;
+                        for _ in s..e {
+                            let k = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+                            if k < t {
+                                off += 10;
+                                continue;
+                            }
+                            if k == t {
+                                slots[i] = u64::from_le_bytes(
+                                    bytes[off + 2..off + 10].try_into().expect("8 bytes"),
+                                );
+                                found_mask |= 1u32 << i;
+                            }
+                            break;
+                        }
+                    }
+                }
+                KeyLoWidth::U32 => {
+                    for i in 0..n {
+                        let (s, e) = (ranges[i].0 as usize, ranges[i].1 as usize);
+                        if s == e {
+                            continue;
+                        }
+                        let t = targets[i];
+                        let mut off = s * 12;
+                        for _ in s..e {
+                            let k = u32::from_le_bytes(
+                                bytes[off..off + 4].try_into().expect("4 bytes"),
+                            );
+                            if k < t {
+                                off += 12;
+                                continue;
+                            }
+                            if k == t {
+                                slots[i] = u64::from_le_bytes(
+                                    bytes[off + 4..off + 12].try_into().expect("8 bytes"),
+                                );
+                                found_mask |= 1u32 << i;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Phase 3: unpack matched slots into `o_slice`
+            for i in 0..n {
+                if (found_mask & (1u32 << i)) == 0 {
+                    o_slice[i] = None;
+                } else {
+                    let slot = slots[i];
+                    if !is_multi_slot(slot) {
+                        let (global_pos, is_rc) = unpack_inline_slot(slot);
+                        o_slice[i] = Some(MinimizerHits::Inline { global_pos, is_rc });
+                    } else {
+                        let (offset, count, truncated) = unpack_multi_slot(slot);
+                        o_slice[i] = Some(MinimizerHits::Postings {
+                            offset,
+                            positions: &self.postings[offset..offset + count],
+                            strands: self.strands,
+                            truncated,
+                        });
+                    }
+                }
+            }
+
+            base += n;
         }
     }
 }

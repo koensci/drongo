@@ -765,11 +765,14 @@ fn robust_af_ll(k: u32, n: u32, expected_af: f64, rho: f64) -> f64 {
     log_sum_exp2((0.97f64).ln() + ll_bb, (0.03f64).ln() + ll_unif)
 }
 
-/// Infer Xi/XTR-immune DNA sex from `.didx` 100 kb mappability-normalized bins (`BIN_FLAG_MSY_XDEG`,
-/// `BIN_FLAG_NON_PAR_X`, autosomal non-blacklist bins) plus optional non-PAR `chrX` het-SNP rescue.
-pub fn infer_dna_sex(
+/// Infer Xi/XTR-immune DNA sex directly from pre-aggregated `.didx` 100 kb bin counts
+/// (`counts_100k_mq20` for autosomal/non-PAR chrX bins and `counts_100k_mq30` for MSY chrY bins)
+/// plus optional non-PAR `chrX` het-SNP rescue. Avoids materializing `Vec<UniqueFragment>` on
+/// deep 500M+ Hi-C/Micro-C libraries.
+pub fn infer_dna_sex_from_100k_bins(
     didx: &MmapDidx,
-    sorted_frags: &[drongo_align::UniqueFragment],
+    counts_100k_mq20: &[u32],
+    counts_100k_mq30: &[u32],
     tracked: Option<&TrackedSiteIndex>,
     site_counts: &[TrackedSiteCounts],
 ) -> DnaSexQcReport {
@@ -779,26 +782,12 @@ pub fn infer_dna_sex(
         return DnaSexQcReport::default();
     }
 
-    // Group 100 kb bins by chrom_id for O(N) binning
-    let mut bin_ranges = vec![(0usize, 0usize); chroms.len()];
-    {
-        let mut i = 0usize;
-        while i < bins.len() {
-            let cid = bins[i].chrom_id as usize;
-            let s = i;
-            while i < bins.len() && (bins[i].chrom_id as usize) == cid {
-                i += 1;
-            }
-            if cid < bin_ranges.len() {
-                bin_ranges[cid] = (s, i);
-            }
-        }
-    }
-
     let mut auto_mb = 0.0f64;
     let mut chrx_mb = 0.0f64;
     let mut chry_mb = 0.0f64;
-    let mut bin_class = vec![0u8; bins.len()]; // 1=auto, 2=non-PAR X, 3=MSY X-deg Y
+    let mut auto_frags = 0u64;
+    let mut chrx_frags = 0u64;
+    let mut chry_frags = 0u64;
     for (bi, b) in bins.iter().enumerate() {
         if (b.flags & BIN_FLAG_BLACKLIST) != 0 {
             continue;
@@ -809,43 +798,17 @@ pub fn infer_dna_sex(
         }
         let eff_mb = ((b.end.saturating_sub(b.start)) as f64) * mfrac / 1_000_000.0;
         let c = &chroms[b.chrom_id as usize];
+        let c20 = counts_100k_mq20.get(bi).copied().unwrap_or(0) as u64;
+        let c30 = counts_100k_mq30.get(bi).copied().unwrap_or(0) as u64;
         if c.is_autosome() && mfrac >= 0.45 {
-            bin_class[bi] = 1;
             auto_mb += eff_mb;
+            auto_frags += c20;
         } else if (b.flags & BIN_FLAG_NON_PAR_X) != 0 && mfrac >= 0.45 {
-            bin_class[bi] = 2;
             chrx_mb += eff_mb;
+            chrx_frags += c20;
         } else if (b.flags & BIN_FLAG_MSY_XDEG) != 0 {
-            bin_class[bi] = 3;
             chry_mb += eff_mb;
-        }
-    }
-
-    let mut auto_frags = 0u64;
-    let mut chrx_frags = 0u64;
-    let mut chry_frags = 0u64;
-    for fr in sorted_frags {
-        if fr.mapq() < 20 {
-            continue;
-        }
-        let cid = fr.chrom_id as usize;
-        if cid >= bin_ranges.len() {
-            continue;
-        }
-        let (bs, be) = bin_ranges[cid];
-        if bs == be {
-            continue;
-        }
-        let mid = fr.start + fr.raw_len() / 2;
-        let rel = (mid / 100_000) as usize;
-        let bi = bs + rel;
-        if bi < be {
-            match bin_class[bi] {
-                1 => auto_frags += 1,
-                2 => chrx_frags += 1,
-                3 if fr.mapq() >= 30 => chry_frags += 1,
-                _ => {}
-            }
+            chry_frags += c30;
         }
     }
 
@@ -924,6 +887,65 @@ pub fn infer_dna_sex(
         chrx_covered_snps: chrx_cov,
         chrx_het_rate,
     }
+}
+
+/// Infer Xi/XTR-immune DNA sex from `.didx` 100 kb mappability-normalized bins (`BIN_FLAG_MSY_XDEG`,
+/// `BIN_FLAG_NON_PAR_X`, autosomal non-blacklist bins) plus optional non-PAR `chrX` het-SNP rescue.
+pub fn infer_dna_sex(
+    didx: &MmapDidx,
+    sorted_frags: &[drongo_align::UniqueFragment],
+    tracked: Option<&TrackedSiteIndex>,
+    site_counts: &[TrackedSiteCounts],
+) -> DnaSexQcReport {
+    let bins = didx.cnv_bins_100k();
+    let chroms = didx.chroms();
+    if bins.is_empty() {
+        return DnaSexQcReport::default();
+    }
+
+    // Group 100 kb bins by chrom_id for O(N) binning
+    let mut bin_ranges = vec![(0usize, 0usize); chroms.len()];
+    {
+        let mut i = 0usize;
+        while i < bins.len() {
+            let cid = bins[i].chrom_id as usize;
+            let s = i;
+            while i < bins.len() && (bins[i].chrom_id as usize) == cid {
+                i += 1;
+            }
+            if cid < bin_ranges.len() {
+                bin_ranges[cid] = (s, i);
+            }
+        }
+    }
+
+    let mut counts_mq20 = vec![0u32; bins.len()];
+    let mut counts_mq30 = vec![0u32; bins.len()];
+    for fr in sorted_frags {
+        let mq = fr.mapq();
+        if mq < 20 {
+            continue;
+        }
+        let cid = fr.chrom_id as usize;
+        if cid >= bin_ranges.len() {
+            continue;
+        }
+        let (bs, be) = bin_ranges[cid];
+        if bs == be {
+            continue;
+        }
+        let mid = fr.start + fr.raw_len() / 2;
+        let rel = (mid / 100_000) as usize;
+        let bi = bs + rel;
+        if bi < be {
+            counts_mq20[bi] = counts_mq20[bi].saturating_add(1);
+            if mq >= 30 {
+                counts_mq30[bi] = counts_mq30[bi].saturating_add(1);
+            }
+        }
+    }
+
+    infer_dna_sex_from_100k_bins(didx, &counts_mq20, &counts_mq30, tracked, site_counts)
 }
 
 /// Reference-free VerifyBamID-style 3-component `Contam_Alpha` MLE on homozygous common SNPs.
@@ -1059,6 +1081,18 @@ pub fn authenticate_sample(
     cfg: &FingerprintConfig,
 ) -> SampleFingerprintReport {
     let sex_qc = infer_dna_sex(didx, sorted_frags, Some(tracked), site_counts);
+    authenticate_sample_with_sex(ann, tracked, site_counts, sex_qc, cfg)
+}
+
+/// Authenticate a sample against a `.lann`/`.sann` cell-line panel using a pre-computed
+/// `DnaSexQcReport` (e.g. from streaming 100 kb bins in 3D Hi-C/Micro-C pipelines).
+pub fn authenticate_sample_with_sex(
+    ann: &MmapAnn,
+    tracked: &TrackedSiteIndex,
+    site_counts: &[TrackedSiteCounts],
+    sex_qc: DnaSexQcReport,
+    cfg: &FingerprintConfig,
+) -> SampleFingerprintReport {
     let ref_free_contam = estimate_ref_free_contamination(tracked, site_counts, cfg.seq_err);
     let fp_snps = ann.fp_snps();
     let total_fp_snps = fp_snps.len();

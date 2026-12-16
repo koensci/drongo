@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod dedup;
 pub mod gotoh;
+pub mod hic;
 pub mod io;
 pub mod mapper;
 
@@ -19,6 +20,11 @@ pub use dedup::{
     FragmentDeduper, LibraryComplexity, Tn5ShiftMode, UmiMode, UniqueFragment,
 };
 pub use gotoh::{compute_mapq, AlignConfig, CigarOp};
+pub use hic::{
+    align_hic_mate, align_hic_pair, is_linear_fr_bridge, resolve_hic_walk, HicAlignScratch,
+    HicPairOutcome, HicSegment, PairType, ResolvedHicContact, WalksPolicy,
+    DEFAULT_HIC_MAX_INTER_ALIGN_GAP, DEFAULT_HIC_MAX_MOLECULE_SIZE,
+};
 pub use io::{FastqReader, PairedFastqReader, PairedQualChunk, QualFastqChunk, DEFAULT_CHUNK_SIZE};
 pub use mapper::{
     align_paired_reads, align_single_read, AlignScratch, CircularDiscordantPair,
@@ -70,6 +76,9 @@ pub enum AssayPreset {
     CutTag,
     Chip,
     Wgs,
+    Hic,
+    MicroC,
+    HiChip,
 }
 
 impl AssayPreset {
@@ -80,6 +89,9 @@ impl AssayPreset {
             "cuttag" | "cut&tag" | "cut-tag" | "cutandtag" => Some(Self::CutTag),
             "chip" | "chip-seq" | "chipseq" => Some(Self::Chip),
             "wgs" | "dna" | "input" => Some(Self::Wgs),
+            "hic" | "hi-c" | "arima" | "omnic" | "omni-c" => Some(Self::Hic),
+            "microc" | "micro-c" => Some(Self::MicroC),
+            "hichip" | "hi-chip" | "placseq" | "plac-seq" => Some(Self::HiChip),
             _ => None,
         }
     }
@@ -91,7 +103,16 @@ impl AssayPreset {
             Self::CutTag => "CUT&Tag",
             Self::Chip => "ChIP",
             Self::Wgs => "WGS",
+            Self::Hic => "Hi-C",
+            Self::MicroC => "Micro-C",
+            Self::HiChip => "HiChIP",
         }
+    }
+
+    /// True if this preset runs the 3D proximity-ligation chimeric pipeline (`Hi-C`, `Micro-C`, `HiChIP`).
+    #[inline]
+    pub const fn is_3d_conformation(self) -> bool {
+        matches!(self, Self::Hic | Self::MicroC | Self::HiChip)
     }
 
     /// Whether Tn5 `+4/-5` shift is enabled by default for this assay.
@@ -105,6 +126,7 @@ impl AssayPreset {
             Self::Atac => 2000,
             Self::CutRun => 700,
             Self::CutTag | Self::Chip | Self::Wgs => 1000,
+            Self::Hic | Self::MicroC | Self::HiChip => 750,
         }
     }
 
@@ -112,15 +134,22 @@ impl AssayPreset {
     pub const fn default_min_read_len(self) -> usize {
         match self {
             Self::Atac => 30,
-            Self::CutRun | Self::CutTag | Self::Chip | Self::Wgs => 25,
+            Self::CutRun
+            | Self::CutTag
+            | Self::Chip
+            | Self::Wgs
+            | Self::Hic
+            | Self::MicroC
+            | Self::HiChip => 25,
         }
     }
 
-    /// Default minimum MAPQ for retaining nuclear fragments.
+    /// Default minimum MAPQ for retaining nuclear fragments / contacts.
     pub const fn default_min_mapq(self) -> u8 {
         match self {
             Self::Atac | Self::Chip => 30,
             Self::CutRun | Self::CutTag | Self::Wgs => 20,
+            Self::Hic | Self::MicroC | Self::HiChip => 10,
         }
     }
 

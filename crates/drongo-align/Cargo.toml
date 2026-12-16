@@ -9,10 +9,10 @@ documentation.workspace = true
 keywords.workspace = true
 categories = ["science::bioinformatics"]
 readme = "../../README.md"
-description = "Single-pass paired-end chromatin aligner (Wave-0 adapter/poly-G/dovetail trim, minimizer seeding, 2-bit XOR + Kogge-Stone banded Gotoh, MAPQ, 256-way sharded dedup) for Drongo"
+description = "Single-pass paired-end chromatin & chimeric Hi-C aligner (Wave-0 adapter/poly-G/dovetail trim, 3-phase MLP minimizer seeding, anchored mate fast-path, NEON Kogge-Stone banded Gotoh, MAPQ, 256-way sharded dedup) for Drongo"
 
 [dependencies]
-drongo-index = { version = "0.1.0", path = "../drongo-index" }
+drongo-index = { version = "0.2.0", path = "../drongo-index" }
 flate2.workspace = true
 memchr.workspace = true
 rayon.workspace = true

@@ -8,13 +8,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
 repository = "https://github.com/koensci/drongo"
 documentation = "https://github.com/koensci/drongo#readme"
-keywords = ["bioinformatics", "atac-seq", "cutandrun", "chip-seq", "genomics"]
+keywords = ["bioinformatics", "atac-seq", "cutandrun", "hi-c", "genomics"]
 
 [workspace.dependencies]
 bytemuck = { version = "1.21", features = ["derive"] }

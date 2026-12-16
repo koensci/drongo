@@ -281,7 +281,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "drongo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "drongo-align",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "drongo-align"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "drongo-index",
  "flate2",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "drongo-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "drongo-index"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "crc32fast",

@@ -266,7 +266,11 @@ pub fn find_internal_enriched_windows(
     let total_bins = (total_nuclear_bp / (ENRICH_BIN_BP as u64)).max(1);
     let genome_mean = (sorted_frags.len() as f64) / (total_bins as f64);
     let min_bin_cnt = (3.0 * genome_mean).ceil().max(5.0) as u32;
-    let merge_gap: u32 = if assay == AssayPreset::Chip { 500 } else { 200 };
+    let merge_gap: u32 = if matches!(assay, AssayPreset::Chip | AssayPreset::HiChip) {
+        500
+    } else {
+        200
+    };
     let flank_pad: u32 = 150;
 
     let per_chrom: Vec<Vec<EnrichedWindow>> = (0..chroms.len())

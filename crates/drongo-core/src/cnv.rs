@@ -605,7 +605,7 @@ pub fn call_dna_cnv(
 ) -> CnvReport {
     let chroms = didx.chroms();
     let n_chroms = chroms.len();
-    let offpeak_mode = !matches!(assay, AssayPreset::Wgs);
+    let offpeak_mode = !matches!(assay, AssayPreset::Wgs | AssayPreset::Hic | AssayPreset::MicroC);
 
     // Build padded sorted enriched windows per chromosome for O(log W) off-peak filtering
     let mut pad_wins: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_chroms];
@@ -695,6 +695,60 @@ pub fn call_dna_cnv(
                         counts_100k_bg[off100 + b_idx].saturating_add(1);
                 }
             }
+        }
+    }
+
+    call_dna_cnv_from_bins(
+        didx,
+        &counts_100k_bg,
+        &counts_25k_bg,
+        &counts_25k_all,
+        background_frags,
+        offpeak_mode,
+        tracked,
+        site_counts,
+        circular_rf_pairs,
+        cfg,
+    )
+}
+
+/// Streaming bin-based DNA CNV / LOH / HomDel / ecDNA caller using pre-binned 100 kb and 25 kb
+/// anchor counts (avoids materializing `Vec<UniqueFragment>` on deep Hi-C / Micro-C libraries).
+#[allow(clippy::too_many_arguments)]
+pub fn call_dna_cnv_from_bins(
+    didx: &MmapDidx,
+    counts_100k_bg: &[u32],
+    counts_25k_bg: &[u32],
+    counts_25k_all: &[u32],
+    background_frags: u64,
+    offpeak_mode: bool,
+    tracked: Option<&TrackedSiteIndex>,
+    site_counts: Option<&[TrackedSiteCounts]>,
+    circular_rf_pairs: &[CircularDiscordantPair],
+    cfg: &CnvConfig,
+) -> CnvReport {
+    let chroms = didx.chroms();
+    let n_chroms = chroms.len();
+    let bins_100k = didx.cnv_bins_100k();
+    let bins_25k = didx.cnv_bins_25k();
+    let mut chrom_100k_off = vec![(0usize, 0usize); n_chroms];
+    for (idx, b) in bins_100k.iter().enumerate() {
+        let cid = b.chrom_id as usize;
+        if cid < n_chroms {
+            if chrom_100k_off[cid].1 == 0 {
+                chrom_100k_off[cid].0 = idx;
+            }
+            chrom_100k_off[cid].1 += 1;
+        }
+    }
+    let mut chrom_25k_off = vec![(0usize, 0usize); n_chroms];
+    for (idx, b) in bins_25k.iter().enumerate() {
+        let cid = b.chrom_id as usize;
+        if cid < n_chroms {
+            if chrom_25k_off[cid].1 == 0 {
+                chrom_25k_off[cid].0 = idx;
+            }
+            chrom_25k_off[cid].1 += 1;
         }
     }
 
@@ -972,8 +1026,8 @@ pub fn call_dna_cnv(
         didx,
         bins_25k,
         &chrom_25k_off,
-        &counts_25k_bg,
-        &counts_25k_all,
+        counts_25k_bg,
+        counts_25k_all,
         &baf_by_chrom,
         circular_rf_pairs,
         offpeak_mode,

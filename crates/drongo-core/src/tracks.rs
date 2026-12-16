@@ -9,12 +9,59 @@ use crate::bigwig::{write_bigwig, BedGraphInterval, ChromBedGraph};
 use crate::{DrongoError, Result};
 use drongo_align::{Tn5ShiftMode, UniqueFragment};
 use drongo_index::MmapDidx;
-use flate2::write::GzEncoder;
 use flate2::Compression;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::BufWriter;
 use std::path::Path;
+
+#[inline]
+fn push_u32_ascii(out: &mut Vec<u8>, mut v: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = 10usize;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn push_u64_ascii(out: &mut Vec<u8>, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = 20usize;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn push_f32_4dp_ascii(out: &mut Vec<u8>, val: f32) {
+    if val.is_finite() && (0.0..1e14).contains(&val) {
+        let scaled = ((val as f64) * 10_000.0).round_ties_even() as u64;
+        let int_part = scaled / 10_000;
+        let frac = (scaled % 10_000) as u32;
+        push_u64_ascii(out, int_part);
+        out.push(b'.');
+        out.push(b'0' + ((frac / 1000) % 10) as u8);
+        out.push(b'0' + ((frac / 100) % 10) as u8);
+        out.push(b'0' + ((frac / 10) % 10) as u8);
+        out.push(b'0' + (frac % 10) as u8);
+    } else {
+        use std::io::Write as _;
+        let _ = write!(out, "{val:.4}");
+    }
+}
 
 /// Signal mode for `.bedGraph.gz` and `.bw` coverage tracks.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -106,18 +153,24 @@ pub fn write_fragments_bed_gz(
     let formatted: Vec<(Vec<u8>, u64)> = chrom_slices
         .par_iter()
         .map(|&(cid, s_idx, e_idx)| {
-            let cname = didx.get_str(chroms[cid].name);
+            let cname = didx.get_str(chroms[cid].name).as_bytes();
             let clen = chroms[cid].length;
             let slice = &sorted_frags[s_idx..e_idx];
-            let mut out = String::with_capacity(slice.len() * 28);
+            let mut out = Vec::with_capacity(slice.len() * 28);
             let mut count = 0u64;
-            use std::fmt::Write as _;
             if tn5_mode == Tn5ShiftMode::None {
                 for fr in slice {
                     if fr.end <= fr.start {
                         continue;
                     }
-                    let _ = writeln!(out, "{cname}\t{}\t{}\t.\t{}", fr.start, fr.end, fr.dup_count);
+                    out.extend_from_slice(cname);
+                    out.push(b'\t');
+                    push_u32_ascii(&mut out, fr.start);
+                    out.push(b'\t');
+                    push_u32_ascii(&mut out, fr.end);
+                    out.extend_from_slice(b"\t.\t");
+                    push_u32_ascii(&mut out, fr.dup_count as u32);
+                    out.push(b'\n');
                     count += 1;
                 }
             } else {
@@ -130,11 +183,18 @@ pub fn write_fragments_bed_gz(
                 // Full tuple sort guarantees strict `-t 1 == -t 16` determinism on equal spans
                 tmp_shifted.sort_unstable();
                 for &(s, e, dup) in &tmp_shifted {
-                    let _ = writeln!(out, "{cname}\t{s}\t{e}\t.\t{dup}");
+                    out.extend_from_slice(cname);
+                    out.push(b'\t');
+                    push_u32_ascii(&mut out, s);
+                    out.push(b'\t');
+                    push_u32_ascii(&mut out, e);
+                    out.extend_from_slice(b"\t.\t");
+                    push_u32_ascii(&mut out, dup as u32);
+                    out.push(b'\n');
                     count += 1;
                 }
             }
-            (out.into_bytes(), count)
+            (out, count)
         })
         .collect();
 
@@ -268,25 +328,44 @@ pub fn build_bedgraph_tracks(
         .collect()
 }
 
-/// Write a gzipped 4-column `.bedGraph.gz` directly compatible with `SEACR` and `bedtools`.
+/// Write a BGZF-compressed (valid gzip + `tabix -p bed`-compatible) 4-column `.bedGraph.gz`
+/// directly compatible with `SEACR` and `bedtools`, using parallel per-chrom ASCII formatting
+/// and parallel 64 KiB BGZF block compression.
 pub fn write_bedgraph_gz(path: &Path, tracks: &[ChromBedGraph]) -> Result<u64> {
     let f = File::create(path).map_err(|e| DrongoError::io_path(path, e))?;
-    let mut w = BufWriter::with_capacity(
-        1024 * 1024,
-        GzEncoder::new(f, Compression::fast()),
-    );
-    let mut line_buf = String::with_capacity(96);
+    let mut w = BgzfWriter::new(BufWriter::with_capacity(2 * 1024 * 1024, f), Compression::fast());
+
+    let formatted: Vec<(Vec<u8>, u64)> = tracks
+        .par_iter()
+        .map(|tr| {
+            if tr.intervals.is_empty() {
+                return (Vec::new(), 0);
+            }
+            let cname = tr.name.as_bytes();
+            let mut out = Vec::with_capacity(tr.intervals.len() * 32);
+            for iv in &tr.intervals {
+                out.extend_from_slice(cname);
+                out.push(b'\t');
+                push_u32_ascii(&mut out, iv.start);
+                out.push(b'\t');
+                push_u32_ascii(&mut out, iv.end);
+                out.push(b'\t');
+                push_f32_4dp_ascii(&mut out, iv.value);
+                out.push(b'\n');
+            }
+            let cnt = tr.intervals.len() as u64;
+            (out, cnt)
+        })
+        .collect();
+
     let mut count = 0u64;
-    for tr in tracks {
-        for iv in &tr.intervals {
-            line_buf.clear();
-            use std::fmt::Write as _;
-            let _ = writeln!(line_buf, "{}\t{}\t{}\t{:.4}", tr.name, iv.start, iv.end, iv.value);
-            w.write_all(line_buf.as_bytes())?;
-            count += 1;
+    for (bytes, cnt) in formatted {
+        if !bytes.is_empty() {
+            w.write_all_parallel(&bytes)?;
+            count += cnt;
         }
     }
-    w.flush()?;
+    w.finish()?;
     Ok(count)
 }
 

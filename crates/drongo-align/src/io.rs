@@ -26,7 +26,7 @@ pub struct QualFastqChunk {
 #[inline]
 fn hash_read_name(header_line: &[u8]) -> u64 {
     let mut s = header_line.strip_prefix(b"@").unwrap_or(header_line);
-    if let Some(ws) = s.iter().position(|&b| b == b' ' || b == b'\t') {
+    if let Some(ws) = memchr::memchr2(b' ', b'\t', s) {
         s = &s[..ws];
     }
     if s.len() >= 2 && s[s.len() - 2] == b'/' && (s[s.len() - 1] == b'1' || s[s.len() - 1] == b'2')
@@ -229,6 +229,142 @@ impl FastqReader {
         }
     }
 
+    #[inline]
+    fn read_header_fast(
+        &mut self,
+        chunk: &mut QualFastqChunk,
+        record_umi: bool,
+        allow_next_lane: bool,
+    ) -> Result<bool> {
+        loop {
+            let reader = match self.current.as_mut() {
+                Some(r) => r,
+                None => return Ok(false),
+            };
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
+                if allow_next_lane {
+                    if let Some(next_path) = self.pending.pop_front() {
+                        self.current = Some(open_fastq_stream(&next_path)?);
+                        continue;
+                    }
+                }
+                self.current = None;
+                return Ok(false);
+            }
+            if let Some(nl) = memchr::memchr(b'\n', avail) {
+                let mut end = nl;
+                if end > 0 && avail[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                if end == 0 {
+                    reader.consume(nl + 1);
+                    continue;
+                }
+                let line = &avail[..end];
+                if line[0] != b'@' {
+                    let msg = String::from_utf8_lossy(line).into_owned();
+                    reader.consume(nl + 1);
+                    return Err(AlignError::Parse(format!(
+                        "expected FASTQ '@' header, got {msg:?}"
+                    )));
+                }
+                chunk.name_hashes.push(hash_read_name(line));
+                if record_umi && self.umi_mode != UmiMode::None {
+                    chunk.umi_hashes.push(extract_umi_hash(line, self.umi_mode));
+                }
+                reader.consume(nl + 1);
+                return Ok(true);
+            }
+            // Fallback for lines crossing the 512 KiB BufReader boundary or missing trailing '\n'
+            if !self.read_line_into_scratch(allow_next_lane)? {
+                return Ok(false);
+            }
+            if self.line_buf.is_empty() {
+                continue;
+            }
+            if self.line_buf.first() != Some(&b'@') {
+                return Err(AlignError::Parse(format!(
+                    "expected FASTQ '@' header, got {:?}",
+                    String::from_utf8_lossy(&self.line_buf)
+                )));
+            }
+            chunk.name_hashes.push(hash_read_name(&self.line_buf));
+            if record_umi && self.umi_mode != UmiMode::None {
+                chunk
+                    .umi_hashes
+                    .push(extract_umi_hash(&self.line_buf, self.umi_mode));
+            }
+            return Ok(true);
+        }
+    }
+
+    #[inline]
+    fn read_line_append_to(&mut self, dst: &mut Vec<u8>) -> Result<Option<usize>> {
+        let reader = match self.current.as_mut() {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            self.current = None;
+            return Ok(None);
+        }
+        if let Some(nl) = memchr::memchr(b'\n', avail) {
+            let mut end = nl;
+            if end > 0 && avail[end - 1] == b'\r' {
+                end -= 1;
+            }
+            dst.extend_from_slice(&avail[..end]);
+            reader.consume(nl + 1);
+            return Ok(Some(end));
+        }
+        if !self.read_line_into_scratch(false)? {
+            return Ok(None);
+        }
+        let len = self.line_buf.len();
+        dst.extend_from_slice(&self.line_buf);
+        Ok(Some(len))
+    }
+
+    #[inline]
+    fn skip_plus_line(&mut self) -> Result<()> {
+        let reader = match self.current.as_mut() {
+            Some(r) => r,
+            None => return Err(AlignError::Parse("truncated FASTQ '+' separator line".into())),
+        };
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            self.current = None;
+            return Err(AlignError::Parse("truncated FASTQ '+' separator line".into()));
+        }
+        if let Some(nl) = memchr::memchr(b'\n', avail) {
+            let mut end = nl;
+            if end > 0 && avail[end - 1] == b'\r' {
+                end -= 1;
+            }
+            if end == 0 || avail[0] != b'+' {
+                let msg = String::from_utf8_lossy(&avail[..end]).into_owned();
+                reader.consume(nl + 1);
+                return Err(AlignError::Parse(format!(
+                    "expected FASTQ '+' separator, got {msg:?}"
+                )));
+            }
+            reader.consume(nl + 1);
+            return Ok(());
+        }
+        if !self.read_line_into_scratch(false)? {
+            return Err(AlignError::Parse("truncated FASTQ '+' separator line".into()));
+        }
+        if self.line_buf.first() != Some(&b'+') {
+            return Err(AlignError::Parse(format!(
+                "expected FASTQ '+' separator, got {:?}",
+                String::from_utf8_lossy(&self.line_buf)
+            )));
+        }
+        Ok(())
+    }
+
     pub fn read_into_chunk(&mut self, chunk: &mut QualFastqChunk, record_umi: bool) -> Result<bool> {
         self.read_into_chunk_opt(chunk, record_umi, true)
     }
@@ -239,53 +375,24 @@ impl FastqReader {
         record_umi: bool,
         allow_next_lane: bool,
     ) -> Result<bool> {
-        loop {
-            if !self.read_line_into_scratch(allow_next_lane)? {
-                return Ok(false);
-            }
-            if !self.line_buf.is_empty() {
-                break;
-            }
-        }
-        if self.line_buf.first() != Some(&b'@') {
-            return Err(AlignError::Parse(format!(
-                "expected FASTQ '@' header, got {:?}",
-                String::from_utf8_lossy(&self.line_buf)
-            )));
-        }
-        chunk.name_hashes.push(hash_read_name(&self.line_buf));
-        if record_umi && self.umi_mode != UmiMode::None {
-            chunk
-                .umi_hashes
-                .push(extract_umi_hash(&self.line_buf, self.umi_mode));
+        if !self.read_header_fast(chunk, record_umi, allow_next_lane)? {
+            return Ok(false);
         }
 
-        if !self.read_line_into_scratch(false)? {
-            return Err(AlignError::Parse("truncated FASTQ sequence line".into()));
-        }
-        let seq_len = self.line_buf.len();
-        chunk.seqs.extend_from_slice(&self.line_buf);
+        let seq_len = self
+            .read_line_append_to(&mut chunk.seqs)?
+            .ok_or_else(|| AlignError::Parse("truncated FASTQ sequence line".into()))?;
 
-        if !self.read_line_into_scratch(false)? {
-            return Err(AlignError::Parse("truncated FASTQ '+' separator line".into()));
-        }
-        if self.line_buf.first() != Some(&b'+') {
+        self.skip_plus_line()?;
+
+        let qual_len = self
+            .read_line_append_to(&mut chunk.quals)?
+            .ok_or_else(|| AlignError::Parse("truncated FASTQ quality line".into()))?;
+        if qual_len != seq_len {
             return Err(AlignError::Parse(format!(
-                "expected FASTQ '+' separator, got {:?}",
-                String::from_utf8_lossy(&self.line_buf)
+                "FASTQ seq len ({seq_len}) != qual len ({qual_len})"
             )));
         }
-
-        if !self.read_line_into_scratch(false)? {
-            return Err(AlignError::Parse("truncated FASTQ quality line".into()));
-        }
-        if self.line_buf.len() != seq_len {
-            return Err(AlignError::Parse(format!(
-                "FASTQ seq len ({seq_len}) != qual len ({})",
-                self.line_buf.len()
-            )));
-        }
-        chunk.quals.extend_from_slice(&self.line_buf);
         let new_off = u32::try_from(chunk.seqs.len())
             .map_err(|_| AlignError::Parse("FASTQ chunk exceeds 4 GiB offset limit".into()))?;
         chunk.offsets.push(new_off);
@@ -381,5 +488,90 @@ impl PairedFastqReader {
             }
         }
         Ok(!pair_chunk.is_empty())
+    }
+
+    /// Fill an entire wave of paired chunks using a single OS thread scope for R1/R2
+    /// parallel decompression, amortizing thread-spawn overhead across `buf.len()` chunks.
+    pub fn fill_wave(
+        &mut self,
+        buf: &mut [PairedQualChunk],
+        chunk_id: &mut u64,
+        max_pairs: usize,
+    ) -> Result<usize> {
+        match self {
+            Self::Separate { r1, r2 } => {
+                let (mut r1_slots, mut r2_slots): (
+                    Vec<&mut QualFastqChunk>,
+                    Vec<&mut QualFastqChunk>,
+                ) = buf.iter_mut().map(|c| (&mut c.r1, &mut c.r2)).unzip();
+                let (res1, res2): (Result<usize>, Result<usize>) = std::thread::scope(|s| {
+                    let h2 = s.spawn(|| -> Result<usize> {
+                        let mut n = 0usize;
+                        for slot in &mut r2_slots {
+                            if !r2.fill_chunk(slot, max_pairs)? {
+                                break;
+                            }
+                            n += 1;
+                        }
+                        Ok(n)
+                    });
+                    let res1 = (|| -> Result<usize> {
+                        let mut n = 0usize;
+                        for slot in &mut r1_slots {
+                            if !r1.fill_chunk(slot, max_pairs)? {
+                                break;
+                            }
+                            n += 1;
+                        }
+                        Ok(n)
+                    })();
+                    let res2 = h2.join().expect("R2 reader thread panicked");
+                    (res1, res2)
+                });
+                let n1 = res1?;
+                let n2 = res2?;
+                if n1 != n2 {
+                    return Err(AlignError::Parse(format!(
+                        "R1 ({n1} chunks) and R2 ({n2} chunks) FASTQ files have mismatched read counts"
+                    )));
+                }
+                for slot in &mut buf[..n1] {
+                    slot.chunk_id = *chunk_id;
+                    if slot.r1.len() != slot.r2.len() {
+                        return Err(AlignError::Parse(format!(
+                            "R1 ({}) and R2 ({}) FASTQ files have mismatched read counts",
+                            slot.r1.len(),
+                            slot.r2.len()
+                        )));
+                    }
+                    if slot.r1.name_hashes != slot.r2.name_hashes {
+                        let bad_idx = slot
+                            .r1
+                            .name_hashes
+                            .iter()
+                            .zip(&slot.r2.name_hashes)
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(0);
+                        let cid = *chunk_id;
+                        return Err(AlignError::Parse(format!(
+                            "R1 and R2 FASTQ read names are out of sync at chunk {cid} pair {bad_idx}"
+                        )));
+                    }
+                    *chunk_id += 1;
+                }
+                Ok(n1)
+            }
+            Self::Interleaved { .. } => {
+                let mut filled = 0usize;
+                for slot in buf.iter_mut() {
+                    if !self.fill_chunk(slot, *chunk_id, max_pairs)? {
+                        break;
+                    }
+                    *chunk_id += 1;
+                    filled += 1;
+                }
+                Ok(filled)
+            }
+        }
     }
 }

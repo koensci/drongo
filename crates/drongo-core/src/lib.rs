@@ -13,6 +13,10 @@ pub mod chromatin_qc;
 pub mod cnv;
 pub mod compare;
 pub mod fingerprint;
+pub mod hic_dedup;
+pub mod hic_pipeline;
+pub mod hic_qc;
+pub mod hic_sv;
 pub mod microbial;
 pub mod pipeline;
 pub mod str_profiler;
@@ -30,15 +34,22 @@ pub use asca::{
 };
 pub use chromatin_qc::{ChromatinQcReport, EnrichedWindow, InsertSizeQc};
 pub use cnv::{
-    builtin_masked_locus_label, call_dna_cnv, write_cnv_reports, CnvArmCall, CnvConfig, CnvReport,
-    CnvSegmentCall, CnvState, FocalCnvCall,
+    builtin_masked_locus_label, call_dna_cnv, call_dna_cnv_from_bins, write_cnv_reports,
+    CnvArmCall, CnvConfig, CnvReport, CnvSegmentCall, CnvState, FocalCnvCall,
 };
 pub use compare::{run_compare, CompareConfig, CompareSummary};
 pub use fingerprint::{
-    authenticate_sample, infer_dna_sex, run_cohort_merge, write_fingerprint_tsv,
-    write_fp_sites_tsv_gz, CohortMergeStats, DnaSexQcReport, FingerprintConfig, FingerprintStatus,
-    SampleFingerprintReport, SiteObsEvent, TrackedSiteCounts, TrackedSiteIndex,
+    authenticate_sample, authenticate_sample_with_sex, infer_dna_sex, infer_dna_sex_from_100k_bins,
+    run_cohort_merge, write_fingerprint_tsv, write_fp_sites_tsv_gz, CohortMergeStats,
+    DnaSexQcReport, FingerprintConfig, FingerprintStatus, SampleFingerprintReport, SiteObsEvent,
+    TrackedSiteCounts, TrackedSiteIndex,
 };
+pub use hic_dedup::{
+    HicContact, HicContactSorter, HicWobbleDeduper, PairsGzWriter, Pass1ExactPairGate,
+};
+pub use hic_pipeline::run_hic_profile;
+pub use hic_qc::{write_hic_qc_reports, HicQcAccum, HicQcReport};
+pub use hic_sv::{write_trans_hubs_tsv, TransHubCall, TransSvMatrix};
 pub use microbial::{
     summarize_microbial, write_microbial_tsv, MicrobialAccum, MicrobialQcReport,
     MicrobialScreenIndex, SpikeInSpecies,

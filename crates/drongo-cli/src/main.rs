@@ -4,7 +4,7 @@
 #![deny(unsafe_code)]
 
 use clap::{Parser, Subcommand};
-use drongo_align::{AssayPreset, Tn5ShiftMode, UmiMode};
+use drongo_align::{AssayPreset, Tn5ShiftMode, UmiMode, WalksPolicy};
 use drongo_core::{
     bind_ann_to_didx, build_lann_from_files, run_cohort_merge, run_compare, run_profile,
     run_str_merge, BuildDbConfig, CompareConfig, DrongoError, MmapAnn, ProfileConfig, SignalMode,
@@ -31,6 +31,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Build a memory-mapped whole-genome `.didx v1` minimizer index from FASTA + optional GTF/blacklist.
     Index {
@@ -93,7 +94,7 @@ enum Commands {
         /// Optional sample name (defaults to `-o` basename).
         #[arg(long = "sample-name")]
         sample_name: Option<String>,
-        /// Assay preset (`atac`, `cutrun`, `cuttag`, `chip`, `wgs`; default `atac`).
+        /// Assay preset (`atac`, `cutrun`, `cuttag`, `chip`, `wgs`, `hic`, `microc`, `hichip`; default `atac`).
         #[arg(long = "assay", default_value = "atac")]
         assay: String,
         /// Override Tn5 shift mode (`classical`, `symmetric`, `none`; defaults from `--assay`).
@@ -162,6 +163,21 @@ enum Commands {
         /// Disable native WASP allele-flip verification on tracked het SNPs (`.asca.snps.tsv.gz`).
         #[arg(long = "no-wasp", default_value_t = false)]
         no_wasp: bool,
+        /// 3D Hi-C / Micro-C / HiChIP walk policy (`5unique`, `5any`, `all`, `mask`; default `5unique`).
+        #[arg(long = "walks-policy", default_value = "5unique")]
+        walks_policy: String,
+        /// 3D 2D-coordinate PCR/optical dedup wobble tolerance in bp (default `3`).
+        #[arg(long = "hic-dedup-wobble", default_value_t = 3)]
+        hic_dedup_wobble: u32,
+        /// Append WASP-verified `allele1` and `allele2` columns (`R`/`A`/`.`) to 4DN `.pairs.gz` (requires `--db`).
+        #[arg(long = "emit-allele-pairs", default_value_t = false)]
+        emit_allele_pairs: bool,
+        /// Maximum in-memory Hi-C contact sort buffer in MB before spilling sorted runs to disk (default `2048`).
+        #[arg(long = "max-hic-mem-mb", default_value_t = 2048)]
+        max_hic_mem_mb: usize,
+        /// Skip writing 4DN BGZF `.pairs.gz` in 3D conformation modes.
+        #[arg(long = "no-pairs", default_value_t = false)]
+        no_pairs: bool,
     },
 
     /// Build a Loris-compatible `.lann v1` annotation database (gnomAD + DepMap genotypes + microbial/spike-in/vector k-mers).
@@ -402,10 +418,20 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             no_cnv,
             no_variants,
             no_wasp,
+            walks_policy,
+            hic_dedup_wobble,
+            emit_allele_pairs,
+            max_hic_mem_mb,
+            no_pairs,
         } => {
             let assay_preset = AssayPreset::parse(&assay).ok_or_else(|| {
                 DrongoError::InvalidParam(format!(
-                    "invalid --assay '{assay}' (expected atac|cutrun|cuttag|chip|wgs)"
+                    "invalid --assay '{assay}' (expected atac|cutrun|cuttag|chip|wgs|hic|microc|hichip)"
+                ))
+            })?;
+            let walks = WalksPolicy::parse(&walks_policy).ok_or_else(|| {
+                DrongoError::InvalidParam(format!(
+                    "invalid --walks-policy '{walks_policy}' (expected 5unique|5any|all|mask)"
                 ))
             })?;
             let tn5_mode = match tn5_shift {
@@ -455,7 +481,9 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             if let Some(mi) = max_insert {
                 cfg.align.max_insert_size = mi;
             }
-            cfg.emit_fragments = !no_fragments;
+            if !assay_preset.is_3d_conformation() {
+                cfg.emit_fragments = !no_fragments;
+            }
             cfg.emit_bedgraph = emit_bedgraph;
             cfg.emit_bigwig = emit_bigwig;
             cfg.signal_mode = sig_mode;
@@ -471,6 +499,13 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             cfg.emit_variants = !no_variants;
             cfg.enable_wasp = !no_wasp;
             cfg.peaks_bed = peaks;
+            cfg.walks_policy = walks;
+            cfg.hic_dedup_wobble = hic_dedup_wobble;
+            cfg.emit_allele_pairs = emit_allele_pairs;
+            cfg.max_hic_mem_mb = max_hic_mem_mb.max(64);
+            if assay_preset.is_3d_conformation() {
+                cfg.emit_pairs = !no_pairs;
+            }
 
             let res = run_profile(&didx, &cfg)?;
             let q = &res.qc;
@@ -494,30 +529,55 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             } else {
                 String::new()
             };
-            println!(
-                "Drongo {} ({}) done in {:.2}s | pairs={} conc={:.1}% chrM={:.2}% | uniq_frags={} NRF={:.3} PBC1={:.3} | med_ins={}bp NFR={:.2} TSS={:.2} FRiP={:.3} (win={}) | sex={}{}{}",
-                q.sample_name,
-                q.assay.as_str(),
-                q.elapsed_secs,
-                q.total_read_pairs,
-                if q.total_read_pairs > 0 {
-                    100.0 * (q.concordant_pairs as f64) / (q.total_read_pairs as f64)
-                } else {
-                    0.0
-                },
-                q.chrm_pct,
-                q.complexity.distinct_fragments,
-                q.complexity.nrf,
-                q.complexity.pbc1,
-                q.insert_qc.median_bp,
-                q.insert_qc.nfr_frac,
-                q.tss_enrichment,
-                q.internal_window_frip,
-                q.internal_windows_count,
-                res.sex_qc.inferred_sex,
-                fp_str,
-                sp_str,
-            );
+            if let Some(ref hqc) = res.hic_qc {
+                let hichip_str = hqc
+                    .hichip_frip
+                    .map(|f| format!(" | 1D_FRiP={f:.3}"))
+                    .unwrap_or_default();
+                println!(
+                    "Drongo {} ({}) done in {:.2}s | pairs={} valid={} dup={:.1}% chrM={:.2}% | cis={:.1}% (cis>=20kb={:.1}%) trans={:.1}% | trans_hubs={}{} | sex={}{}{}",
+                    q.sample_name,
+                    q.assay.as_str(),
+                    hqc.elapsed_secs,
+                    hqc.accum.total_pairs,
+                    hqc.accum.unique_contacts,
+                    hqc.dup_pct,
+                    hqc.chrm_pct,
+                    hqc.cis_pct,
+                    hqc.cis_ge_20k_pct,
+                    hqc.trans_pct,
+                    res.trans_hubs.len(),
+                    hichip_str,
+                    res.sex_qc.inferred_sex,
+                    fp_str,
+                    sp_str,
+                );
+            } else {
+                println!(
+                    "Drongo {} ({}) done in {:.2}s | pairs={} conc={:.1}% chrM={:.2}% | uniq_frags={} NRF={:.3} PBC1={:.3} | med_ins={}bp NFR={:.2} TSS={:.2} FRiP={:.3} (win={}) | sex={}{}{}",
+                    q.sample_name,
+                    q.assay.as_str(),
+                    q.elapsed_secs,
+                    q.total_read_pairs,
+                    if q.total_read_pairs > 0 {
+                        100.0 * (q.concordant_pairs as f64) / (q.total_read_pairs as f64)
+                    } else {
+                        0.0
+                    },
+                    q.chrm_pct,
+                    q.complexity.distinct_fragments,
+                    q.complexity.nrf,
+                    q.complexity.pbc1,
+                    q.insert_qc.median_bp,
+                    q.insert_qc.nfr_frac,
+                    q.tss_enrichment,
+                    q.internal_window_frip,
+                    q.internal_windows_count,
+                    res.sex_qc.inferred_sex,
+                    fp_str,
+                    sp_str,
+                );
+            }
             Ok(())
         }
 
