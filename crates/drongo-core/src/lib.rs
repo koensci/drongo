@@ -42,11 +42,13 @@ pub use compare::{run_compare, CompareConfig, CompareSummary};
 pub use fingerprint::{
     authenticate_panel_with_sex, authenticate_sample, authenticate_sample_with_sex,
     builtin_depmap_panel, discover_cohort_samples, infer_dna_sex, infer_dna_sex_from_100k_bins,
-    parse_qc_tsv, run_cohort_qc, write_fingerprint_tsv, write_fp_sites_tsv_gz,
-    write_fp_sites_tsv_gz_for_panel, AnnFingerprintPanel, AssayProfile, CohortKinshipRow,
-    CohortQcConfig, CohortQcStats, CohortSampleInput, DnaSexQcReport, FingerprintConfig,
-    FingerprintStatus, MmapFpdb, OwnedFpPanel, SampleFingerprintReport, SiteCounts, SiteObsEvent,
-    TrackedSiteCounts, TrackedSiteIndex, CANONICAL_QC_COLUMNS,
+    parse_qc_tsv, run_cohort_qc, run_fastq_qc, scan_fastq_qc, write_fastq_qc_outputs,
+    write_fingerprint_tsv, write_fp_sites_tsv_gz, write_fp_sites_tsv_gz_for_panel,
+    AnnFingerprintPanel, AssayProfile, CohortKinshipRow, CohortQcConfig, CohortQcStats,
+    CohortSampleInput, DnaSexQcReport, FastqQcConfig, FastqQcExternalPanels, FastqQcInput,
+    FastqQcOutputPaths, FastqQcReport, FastqQcSexReport, FingerprintConfig, FingerprintStatus,
+    InferredAssay, MmapFpdb, OwnedFpPanel, QcAssayMode, SampleFingerprintReport, SiteCounts,
+    SiteObsEvent, TrackedSiteCounts, TrackedSiteIndex, CANONICAL_QC_COLUMNS,
 };
 pub use hic_dedup::{
     HicContact, HicContactSorter, HicWobbleDeduper, PairsGzWriter, Pass1ExactPairGate,

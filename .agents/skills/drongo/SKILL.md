@@ -6,19 +6,20 @@ description: >-
   and sample authentication directly from bulk short-read ATAC-seq, CUT&RUN, CUT&Tag,
   ChIP-seq, Hi-C, or low-pass DNA/Input/IgG FASTQs with Drongo (`drongo index`,
   `drongo inspect-index`, `drongo build-db`, `drongo inspect-db`, `drongo profile`,
-  `drongo str-merge`, `drongo cohort-qc`, `drongo compare`): emitting coordinate-sorted
+  `drongo qc`, `drongo str-merge`, `drongo cohort-qc`, `drongo compare`): emitting coordinate-sorted
   BGZF .fragments.bed.gz, 4DN .pairs.gz (with ±wobble 2D dedup, P(s) decay, and
   translocation / ecDNA trans-hub calling), and CPM or spike-in-normalized .bedGraph.gz /
   BigWig v4 .bw tracks (feeding lanceotron-rs, MACS3, SEACR, cooler, or rusty-hiccups),
   running zero-setup built-in DepMap cell-line authentication and Mycoplasma/viral/17-cassette
-  vector QC (or full -d .gann override), inferring DNA sex dosage, running 4-way cross-assay
+  vector QC (including alignment-free, zero-index `drongo qc` on raw FASTQ/FASTA/stdin streams,
+  or full -d .gann override), inferring DNA sex dosage, running 4-way cross-assay
   cohort-qc across Drongo/Loris/Langur/Spurfowl, calling 18-locus forensic STRs, off-peak
   CNVs/HomDels/ecDNA, accessible-region variants, WASP ASCA/ASB, or Case-vs-Control compare.
 ---
 
 # Drongo Zero-BAM Chromatin & 3D-Genome Workflow
 
-**Drongo** (`v0.3.1`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
+**Drongo** (`v0.3.2`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
 
 ## Scope & Tool Selection
 
@@ -32,6 +33,22 @@ description: >-
   - All four share canonical **`.gann v1`**, SAMv1 BGZF **`.fp_sites.tsv.gz`**, unified 2-line **`.qc.tsv`**, and **`cohort-qc`**.
 
 ---
+
+## 0. Fast Zero-Index Forensic QC (`drongo qc`)
+
+Screen raw FASTQ/FASTA or stdin streams without a `.didx` index (`~1.0 s`, `~28 MB` RSS on 2M PE ATAC-seq) for DepMap/CCLE cell-line authentication, contamination, *Mycoplasma*/viral/17-vector screening, sex QC, and cohort-ready `.fp_sites.tsv.gz`:
+
+```bash
+# Paired-end FASTQ (built-in DepMap + Mycoplasma/viral/vector panels used automatically)
+drongo qc -t 4 -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o results/SAMPLE_QC
+
+# Interleaved stdin from sracha with optional .gann DB override
+sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progress \
+  | drongo qc -t 4 -1 - --interleaved -d grch38.gann --sample-name RUN --max-reads 5000000 --assay auto --min-bq 20 -o results/RUN_QC
+```
+
+- Flags: `-1/--r1` (required; `.gz`/BGZF or `-` stdin), `-2/--r2` (conflicts with `--interleaved`), `--interleaved`, `-d/--db <.gann/.lann/.sann>`, `-o/--out`, `--sample-name`, `--max-reads` (`5000000`; `0` = unlimited), `--assay auto|rna|dna`, `--min-bq` (`20`), `-t/--threads`.
+- Emits `<out>.qc.tsv`, `<out>.fp_sites.tsv.gz`, `<out>.fingerprint.tsv`, and `<out>.microbial.tsv` (directly compatible with `drongo cohort-qc`).
 
 ## 1. Build & Verify a `.didx v1` Index (`index`, `inspect-index`)
 

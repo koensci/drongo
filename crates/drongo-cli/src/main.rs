@@ -7,8 +7,9 @@ use clap::{Parser, Subcommand};
 use drongo_align::{AssayPreset, Tn5ShiftMode, UmiMode, WalksPolicy};
 use drongo_core::{
     bind_ann_to_didx, build_gann_from_files, drongo_build_gann_config, run_cohort_qc, run_compare,
-    run_profile, run_str_merge, BuildGannConfig, CohortQcConfig, CompareConfig, DrongoError,
-    MmapAnn, ProfileConfig, SignalMode, TrackNormMode,
+    run_fastq_qc, run_profile, run_str_merge, BuildGannConfig, CohortQcConfig, CompareConfig,
+    DrongoError, FastqQcConfig, FastqQcInput, MmapAnn, ProfileConfig, QcAssayMode, SignalMode,
+    TrackNormMode,
 };
 use drongo_index::{build_didx_from_files, IndexBuildConfig, MmapDidx};
 use std::path::PathBuf;
@@ -260,6 +261,37 @@ enum Commands {
         /// Minimum shared fingerprint SNPs required to classify a sample pair (default `15`).
         #[arg(long = "min-shared-sites", default_value_t = 15)]
         min_shared_sites: usize,
+    },
+
+    /// Fast, alignment-free, zero-index forensic QC on raw FASTQ/FASTA streams (cell-line auth, contamination, Mycoplasma/viral/vector screen, sex QC, and cohort-qc .fp_sites.tsv.gz).
+    Qc {
+        /// Input R1 (or single-end / interleaved) FASTQ/FASTA file (`.gz`/BGZF or `-` for stdin).
+        #[arg(short = '1', long = "r1", required = true)]
+        r1: PathBuf,
+        /// Optional input R2 FASTQ/FASTA file for paired-end libraries.
+        #[arg(short = '2', long = "r2", conflicts_with = "interleaved")]
+        r2: Option<PathBuf>,
+        /// Treat `-1/--r1` as an interleaved paired-end stream.
+        #[arg(long = "interleaved", default_value_t = false)]
+        interleaved: bool,
+        /// Optional `.gann`/`.lann`/`.sann` companion DB (built-in DepMap + Mycoplasma/viral/vector panels used when omitted).
+        #[arg(short = 'd', long = "db")]
+        db: Option<PathBuf>,
+        /// Output file prefix (writes `<out>.qc.tsv`, `<out>.fp_sites.tsv.gz`, `<out>.fingerprint.tsv`, `<out>.microbial.tsv`).
+        #[arg(short = 'o', long = "out", required = true)]
+        out: PathBuf,
+        /// Sample name emitted in output tables (defaults to basename of `-o/--out`).
+        #[arg(long = "sample-name")]
+        sample_name: Option<String>,
+        /// Maximum reads (SE) or read pairs (PE/interleaved) to scan (`0` = unlimited).
+        #[arg(long = "max-reads", default_value_t = 5_000_000)]
+        max_reads: usize,
+        /// Assay classification mode (`auto`, `rna`, or `dna`).
+        #[arg(long = "assay", default_value = "auto")]
+        assay: String,
+        /// Minimum Phred base quality at the SNP base position (ignored for FASTA).
+        #[arg(long = "min-bq", default_value_t = 20)]
+        min_bq: u8,
     },
 
     /// Paired Case-vs-Control chromatin comparison (same-donor check, differential variants/CNV/ASCA, and spike-in/CPM signal shift).
@@ -733,6 +765,83 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             Ok(())
         }
 
+        Commands::Qc {
+            r1,
+            r2,
+            interleaved,
+            db,
+            out,
+            sample_name,
+            max_reads,
+            assay,
+            min_bq,
+        } => {
+            let t0 = Instant::now();
+            let assay_mode = QcAssayMode::parse(&assay).ok_or_else(|| {
+                DrongoError::InvalidParam(format!(
+                    "invalid --assay '{assay}' (expected auto, rna, or dna)"
+                ))
+            })?;
+            let sname = sample_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    out.file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("SAMPLE")
+                        .to_owned()
+                });
+            let input = if interleaved {
+                FastqQcInput::Interleaved(r1)
+            } else if let Some(r2_path) = r2 {
+                FastqQcInput::PairedEnd { r1, r2: r2_path }
+            } else {
+                FastqQcInput::SingleEnd(r1)
+            };
+            let threads = cli
+                .threads
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(usize::from)
+                        .unwrap_or(4)
+                })
+                .max(1);
+            let cfg = FastqQcConfig {
+                sample_name: sname,
+                max_reads,
+                threads,
+                min_bq,
+                assay: assay_mode,
+                ..FastqQcConfig::default()
+            };
+            let (report, paths) = run_fastq_qc(&input, &out, db.as_deref(), &cfg)?;
+            let top_match = report
+                .fingerprint
+                .top_matches
+                .first()
+                .map(|m| format!("{} (LOD={:.1})", m.name, m.lod_score))
+                .unwrap_or_else(|| "None".to_owned());
+            eprintln!(
+                "[drongo qc] sample={} assay={} scanned={} fp_snps={} (mean_dp={:.1}) fp={} top={} contam={:.4}({}) sex={} myco={} vec={} micro={} elapsed={:.2}s -> {}",
+                report.sample_name,
+                report.assay_inferred.as_str(),
+                report.reads_scanned,
+                report.fp_covered_snps,
+                report.fp_mean_dp,
+                report.fingerprint.status.as_str(),
+                top_match,
+                report.fingerprint.ref_free_contam.estimated_alpha,
+                report.contam_status,
+                report.sex.inferred_sex,
+                report.microbial.mycoplasma_status,
+                report.vector_top_hit,
+                report.microbial_top_hit,
+                t0.elapsed().as_secs_f64(),
+                paths.qc_tsv.display(),
+            );
+            Ok(())
+        }
+
         Commands::Compare {
             case,
             control,
@@ -845,5 +954,126 @@ mod tests {
             }
             _ => panic!("expected CohortQc"),
         }
+    }
+
+    #[test]
+    fn test_qc_cli_flags_and_end_to_end_outputs() {
+        // 1. CLI flag parsing (including global -t after subcommand and --interleaved conflict)
+        let cli_pe = Cli::try_parse_from([
+            "drongo",
+            "qc",
+            "-1",
+            "r1.fq.gz",
+            "-2",
+            "r2.fq.gz",
+            "-d",
+            "panel.gann",
+            "-o",
+            "out_prefix",
+            "--sample-name",
+            "K562_test",
+            "--max-reads",
+            "100000",
+            "--assay",
+            "dna",
+            "--min-bq",
+            "25",
+            "-t",
+            "4",
+        ])
+        .unwrap();
+        assert_eq!(cli_pe.threads, Some(4));
+        match cli_pe.command {
+            Commands::Qc {
+                r1,
+                r2,
+                interleaved,
+                db,
+                out,
+                sample_name,
+                max_reads,
+                assay,
+                min_bq,
+            } => {
+                assert_eq!(r1, PathBuf::from("r1.fq.gz"));
+                assert_eq!(r2, Some(PathBuf::from("r2.fq.gz")));
+                assert!(!interleaved);
+                assert_eq!(db, Some(PathBuf::from("panel.gann")));
+                assert_eq!(out, PathBuf::from("out_prefix"));
+                assert_eq!(sample_name.as_deref(), Some("K562_test"));
+                assert_eq!(max_reads, 100_000);
+                assert_eq!(assay, "dna");
+                assert_eq!(min_bq, 25);
+            }
+            _ => panic!("expected Qc"),
+        }
+
+        // --interleaved conflicts with -2
+        assert!(Cli::try_parse_from([
+            "drongo",
+            "qc",
+            "-1",
+            "r1.fq",
+            "-2",
+            "r2.fq",
+            "--interleaved",
+            "-o",
+            "out"
+        ])
+        .is_err());
+
+        // 2. End-to-end execution on synthetic FASTQ verifying all 4 outputs & -t determinism
+        let dir = tempfile::tempdir().unwrap();
+        let fq_path = dir.path().join("reads.fq");
+        let seq = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+        let qual = "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII";
+        let mut fq = String::new();
+        for i in 0..32 {
+            fq.push_str(&format!("@r{i}\n{seq}\n+\n{qual}\n"));
+        }
+        std::fs::write(&fq_path, fq).unwrap();
+
+        let out1 = dir.path().join("sample_t1");
+        let out2 = dir.path().join("sample_t2");
+
+        for (out_p, t) in [(&out1, "1"), (&out2, "2")] {
+            let cli = Cli::try_parse_from([
+                "drongo",
+                "qc",
+                "-1",
+                fq_path.to_str().unwrap(),
+                "-o",
+                out_p.to_str().unwrap(),
+                "--sample-name",
+                "SYNTH_QC",
+                "--max-reads",
+                "1000",
+                "--assay",
+                "auto",
+                "--min-bq",
+                "20",
+                "-t",
+                t,
+            ])
+            .unwrap();
+            run(cli).unwrap();
+        }
+
+        for suffix in [".qc.tsv", ".fp_sites.tsv.gz", ".fingerprint.tsv", ".microbial.tsv"] {
+            let p1 = PathBuf::from(format!("{}{}", out1.display(), suffix));
+            let p2 = PathBuf::from(format!("{}{}", out2.display(), suffix));
+            assert!(p1.exists(), "missing output {}", p1.display());
+            assert!(p2.exists(), "missing output {}", p2.display());
+            let b1 = std::fs::read(&p1).unwrap();
+            let b2 = std::fs::read(&p2).unwrap();
+            assert!(!b1.is_empty(), "empty output {}", p1.display());
+            assert_eq!(b1, b2, "non-deterministic output for {suffix}");
+        }
+
+        let qc_tsv = std::fs::read_to_string(format!("{}.qc.tsv", out1.display())).unwrap();
+        let lines: Vec<&str> = qc_tsv.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2-line horizontal .qc.tsv");
+        assert!(lines[0].starts_with("Sample\tTotal_Fragments\t"));
+        assert!(lines[1].starts_with("SYNTH_QC\t"));
     }
 }

@@ -9,6 +9,10 @@ pub use genomics_qc::cohort::{
     discover_cohort_samples, parse_qc_tsv, run_cohort_qc, CohortKinshipRow, CohortQcConfig,
     CohortQcStats, CohortSampleInput, CANONICAL_QC_COLUMNS,
 };
+pub use genomics_qc::fastq_qc::{
+    scan_fastq_qc, write_fastq_qc_outputs, FastqQcConfig, FastqQcExternalPanels, FastqQcInput,
+    FastqQcOutputPaths, FastqQcReport, FastqQcSexReport, InferredAssay, QcAssayMode,
+};
 pub use genomics_qc::fingerprint::{
     builtin_depmap_panel, classify_cohort_relationship, classify_compare_identity,
     compute_cohort_pairwise_kinship, estimate_verifybamid_contam, read_fp_sites_tsv_gz,
@@ -28,7 +32,7 @@ use drongo_index::MmapDidx;
 use rustc_hash::FxHashMap;
 use std::path::Path;
 
-/// Zero-copy [`FingerprintPanel`] adapter wrapping a [`MmapAnn`] (`.lann v1` or `.sann v1`).
+/// Zero-copy [`FingerprintPanel`] adapter wrapping a [`MmapAnn`] (`.gann v1`, `.lann v1`, or `.sann v1`).
 #[derive(Copy, Clone)]
 pub struct AnnFingerprintPanel<'a>(pub &'a MmapAnn);
 
@@ -61,6 +65,12 @@ impl FingerprintPanel for AnnFingerprintPanel<'_> {
     }
 
     #[inline]
+    fn snp_ref_alt_bases(&self, snp_idx: usize) -> Option<(u8, u8)> {
+        let fp = &self.0.fp_snps()[snp_idx];
+        Some((fp.ref_base(), fp.alt_base()))
+    }
+
+    #[inline]
     fn num_cell_lines(&self) -> usize {
         self.0.cell_lines().len()
     }
@@ -81,6 +91,64 @@ impl FingerprintPanel for AnnFingerprintPanel<'_> {
     fn cell_line_genotype(&self, cl_idx: usize, snp_idx: usize) -> CellLineGenotype {
         self.0.cell_line_genotype(cl_idx, snp_idx)
     }
+}
+
+/// Run alignment-free, zero-index forensic QC on raw FASTQ/FASTA streams, optionally backed by
+/// an external `.gann`/`.lann`/`.sann` companion database, and emit `.qc.tsv`, `.fp_sites.tsv.gz`,
+/// `.fingerprint.tsv`, and `.microbial.tsv`.
+pub fn run_fastq_qc(
+    input: &FastqQcInput,
+    out_prefix: &Path,
+    db_path: Option<&Path>,
+    cfg: &FastqQcConfig,
+) -> Result<(FastqQcReport, FastqQcOutputPaths)> {
+    use genomics_core::types::MicrobialCategory;
+    use genomics_qc::microbial::{MicrobialPanelView, MicrobialScreenIndex, MicrobialTaxonInfo};
+
+    let ann = match db_path {
+        Some(path) => Some(MmapAnn::open(path)?),
+        None => None,
+    };
+
+    let fp_adapter = ann
+        .as_ref()
+        .filter(|a| a.has_cell_lines() && !a.fp_snps().is_empty())
+        .map(AnnFingerprintPanel);
+
+    let ext_micro = ann
+        .as_ref()
+        .filter(|a| a.has_microbial() && !a.microbial_kmers().is_empty())
+        .map(|a| {
+            let taxa: Vec<MicrobialTaxonInfo> = a
+                .microbial_taxa()
+                .iter()
+                .map(|t| MicrobialTaxonInfo {
+                    name: a.get_str(t.name).to_owned(),
+                    accession: a.get_str(t.accession).to_owned(),
+                    category: MicrobialCategory::from_u32(t.category),
+                    indexed_kmers: t.indexed_kmers,
+                })
+                .collect();
+            let view = MicrobialPanelView {
+                k: a.microbial_k(),
+                stride_shift: a.microbial_stride_shift(),
+                taxa,
+                kmers: a.microbial_kmers(),
+            };
+            MicrobialScreenIndex::new(Some(view), |_, _| None)
+        });
+
+    let fp_panel_ref: Option<&dyn FingerprintPanel> =
+        fp_adapter.as_ref().map(|a| a as &dyn FingerprintPanel);
+
+    let panels = FastqQcExternalPanels {
+        fp_panel: fp_panel_ref,
+        microbial_index: ext_micro.as_ref(),
+    };
+
+    let report = scan_fastq_qc(input, cfg, panels)?;
+    let paths = write_fastq_qc_outputs(out_prefix, &report, fp_panel_ref)?;
+    Ok((report, paths))
 }
 
 /// Per-site strand-resolved base pileup counts (BQ >= 20, MAPQ >= 20, PE-overlap deduplicated)
