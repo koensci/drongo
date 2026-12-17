@@ -1,7 +1,7 @@
 //! `drongo`: Pure-Rust, zero-BAM, single-pass genomic profiler and sample authenticator
 //! for ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, and low-pass DNA.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand};
 use drongo_align::{AssayPreset, Tn5ShiftMode, UmiMode, WalksPolicy};

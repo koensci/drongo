@@ -25,7 +25,7 @@ const fn twobit_to_base(b: u8) -> u8 {
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use rustc_hash::{FxHashMap, FxHashSet};
-use statrs::function::gamma::ln_gamma;
+pub use genomics_core::stats::{betabinom_variant_qual, fisher_exact_2x2};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -883,73 +883,6 @@ impl VariantCall {
     pub fn is_pass(&self) -> bool {
         self.filter == "PASS"
     }
-}
-
-/// Exact two-sided 2×2 Fisher's exact test p-value (shared by strand-bias, orientation-bias, & `compare`).
-pub fn fisher_exact_2x2(a: u32, b: u32, c: u32, d: u32) -> f64 {
-    let r1 = (a + b) as usize;
-    let r2 = (c + d) as usize;
-    let c1 = (a + c) as usize;
-    let n = r1 + r2;
-    if n == 0 || r1 == 0 || r2 == 0 || c1 == 0 || c1 == n {
-        return 1.0;
-    }
-    let const_ln = ln_gamma((r1 + 1) as f64)
-        + ln_gamma((r2 + 1) as f64)
-        + ln_gamma((c1 + 1) as f64)
-        + ln_gamma((n - c1 + 1) as f64)
-        - ln_gamma((n + 1) as f64);
-    let hyper_ln_p = |x: usize| -> f64 {
-        let y = r1 - x;
-        let z = c1 - x;
-        let w = r2 - z;
-        const_ln
-            - ln_gamma((x + 1) as f64)
-            - ln_gamma((y + 1) as f64)
-            - ln_gamma((z + 1) as f64)
-            - ln_gamma((w + 1) as f64)
-    };
-    let obs_ln = hyper_ln_p(a as usize) + 1e-12;
-    let lo = c1.saturating_sub(r2);
-    let hi = r1.min(c1);
-    let mut p_sum = 0.0_f64;
-    for x in lo..=hi {
-        let lp = hyper_ln_p(x);
-        if lp <= obs_ln {
-            p_sum += lp.exp();
-        }
-    }
-    p_sum.clamp(0.0, 1.0)
-}
-
-/// Beta-Binomial Phred `QUAL` score testing `alt_count / dp` against sequencing-error null
-/// (`p_err = 0.002`, overdispersion `rho = 0.005`).
-pub fn betabinom_variant_qual(dp: u32, alt: u32) -> f64 {
-    if dp == 0 || alt == 0 {
-        return 0.0;
-    }
-    let k = alt.min(dp);
-    let p_hat = (k as f64 / dp as f64).clamp(0.002, 0.999);
-    if p_hat <= 0.002 {
-        return 0.0;
-    }
-    let rho = 0.005;
-    let m = (1.0 - rho) / rho;
-    let ln_bb = |p: f64| -> f64 {
-        let a = p * m;
-        let b = (1.0 - p) * m;
-        ln_gamma(k as f64 + a)
-            + ln_gamma((dp - k) as f64 + b)
-            - ln_gamma(dp as f64 + a + b)
-            + ln_gamma(a + b)
-            - ln_gamma(a)
-            - ln_gamma(b)
-    };
-    let ll_alt = ln_bb(p_hat);
-    let ll_null = ln_bb(0.002);
-    let llr = (ll_alt - ll_null).max(0.0);
-    // Convert natural-log Bayes factor / LLR to Phred scale (`10 * log10(e) * llr`)
-    (llr * 4.342944819).min(999.0)
 }
 
 #[inline]

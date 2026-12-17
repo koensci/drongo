@@ -1,23 +1,84 @@
 //! Zero-BAM chromatin cell-line authentication (DepMap/CCLE), 2-line BIC-penalized
-//! cross-contamination mixture deconvolution, VerifyBamID reference-free `Contam_Alpha` MLE,
+//! cross-contamination mixture deconvolution, truncation-conditioned VerifyBamID `Contam_Alpha` MLE,
 //! Xi/XTR-immune DNA sex dosage (`chrY` MSY X-degenerate + non-PAR `chrX` + `chrX` het-SNP rescue),
-//! Loris-compatible `.fp_sites.tsv.gz`, and cross-assay `cohort-merge` (ATAC + CUT&RUN + ChIP + RNA).
+//! Loris-compatible `.fp_sites.tsv.gz`, and cross-assay `cohort-merge` — powered by
+//! [`genomics_qc::fingerprint`] and [`genomics_qc::sex`].
+
+pub use genomics_core::stats::log_beta_binomial_pmf as ln_betabinom_pmf;
+pub use genomics_qc::fingerprint::{
+    classify_cohort_relationship, classify_compare_identity, compute_cohort_pairwise_kinship,
+    estimate_verifybamid_contam, read_fp_sites_tsv_gz, write_fingerprint_tsv, write_kinship_tsv,
+    AssayProfile, CellLineInfo, CellLineMatch, FingerprintConfig, FingerprintPanel,
+    FingerprintStatus, InMemoryFingerprintPanel, MixtureCall, MmapFpdb, PairwiseKinshipRow,
+    RefFreeContamReport, SampleFingerprintReport, SampleGenotypeVector, SiteCounts,
+};
+pub use genomics_qc::sex::{classify_dna_sex, DnaSexInput, DnaSexQcReport};
 
 use crate::ann::{AnnBinding, CellLineGenotype, MmapAnn};
 use crate::{DrongoError, Result};
 use drongo_align::{CigarOp, ReadAlignment};
 use drongo_index::format::{BIN_FLAG_BLACKLIST, BIN_FLAG_MSY_XDEG, BIN_FLAG_NON_PAR_X};
-use drongo_index::seq::{base_to_2bit, canonical_chrom_loris};
+use drongo_index::seq::base_to_2bit;
 use drongo_index::MmapDidx;
-use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
-use flate2::Compression;
-use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use statrs::function::gamma::ln_gamma;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+
+/// Zero-copy [`FingerprintPanel`] adapter wrapping a [`MmapAnn`] (`.lann v1` or `.sann v1`).
+#[derive(Copy, Clone)]
+pub struct AnnFingerprintPanel<'a>(pub &'a MmapAnn);
+
+impl FingerprintPanel for AnnFingerprintPanel<'_> {
+    #[inline]
+    fn num_snps(&self) -> usize {
+        self.0.fp_snps().len()
+    }
+
+    #[inline]
+    fn snp_maf(&self, snp_idx: usize) -> f32 {
+        self.0.fp_snps()[snp_idx].maf
+    }
+
+    #[inline]
+    fn snp_is_chrx(&self, snp_idx: usize) -> bool {
+        self.0.fp_snps()[snp_idx].is_chrx()
+    }
+
+    #[inline]
+    fn snp_chrom_pos(&self, snp_idx: usize) -> (&str, u32) {
+        let fp = &self.0.fp_snps()[snp_idx];
+        let chrom = self
+            .0
+            .chrom_names()
+            .get(fp.chrom_id as usize)
+            .map(String::as_str)
+            .unwrap_or("chr1");
+        (chrom, fp.pos)
+    }
+
+    #[inline]
+    fn num_cell_lines(&self) -> usize {
+        self.0.cell_lines().len()
+    }
+
+    #[inline]
+    fn cell_line_info(&self, cl_idx: usize) -> CellLineInfo<'_> {
+        let cl = &self.0.cell_lines()[cl_idx];
+        CellLineInfo {
+            model_id: self.0.get_str(cl.model_id),
+            name: self.0.get_str(cl.name),
+            patient_id: self.0.get_str(cl.patient_id),
+            lineage: self.0.get_str(cl.lineage),
+            synonyms: self.0.get_str(cl.synonyms),
+        }
+    }
+
+    #[inline]
+    fn cell_line_genotype(&self, cl_idx: usize, snp_idx: usize) -> CellLineGenotype {
+        self.0.cell_line_genotype(cl_idx, snp_idx)
+    }
+}
 
 /// Per-site strand-resolved base pileup counts (BQ >= 20, MAPQ >= 20, PE-overlap deduplicated)
 /// plus native WASP-verified allele counts for ASCA / ASB testing.
@@ -51,6 +112,16 @@ impl TrackedSiteCounts {
     #[inline]
     pub const fn wasp_depth(self) -> u32 {
         self.wasp_ref.saturating_add(self.wasp_alt)
+    }
+
+    #[inline]
+    pub const fn as_site_counts(self) -> SiteCounts {
+        SiteCounts {
+            ref_fwd: self.ref_fwd,
+            ref_rev: self.ref_rev,
+            alt_fwd: self.alt_fwd,
+            alt_rev: self.alt_rev,
+        }
     }
 
     #[inline]
@@ -150,7 +221,7 @@ impl TrackedSiteIndex {
             all_sites.push((cid, meta));
         }
 
-        // 2. Add common-BAF gnomAD SNPs (for ref-free Contam_Alpha, chrX het-SNP rescue, and Phase 3 CNV/WASP)
+        // 2. Add common-BAF gnomAD SNPs (for chrX het-SNP rescue and Phase 3 CNV/WASP)
         for g in ann.gnomad_snps() {
             if !g.is_common_baf() {
                 continue;
@@ -224,9 +295,23 @@ impl TrackedSiteIndex {
         }
     }
 
+    /// Project tracked counts onto the `ann.fp_snps()` index space expected by `genomics-qc`.
+    pub fn project_fp_site_counts(&self, site_counts: &[TrackedSiteCounts]) -> Vec<SiteCounts> {
+        self.fp_idx_to_site
+            .iter()
+            .map(|&opt| {
+                opt.and_then(|sidx| site_counts.get(sidx as usize))
+                    .map_or_else(SiteCounts::default, |c| c.as_site_counts())
+            })
+            .collect()
+    }
+
     #[inline]
     pub fn sites_on_chrom(&self, chrom_id: usize) -> &[TrackedSiteMeta] {
-        self.per_chrom.get(chrom_id).map(|v| v.as_slice()).unwrap_or(&[])
+        self.per_chrom
+            .get(chrom_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     #[inline]
@@ -235,7 +320,8 @@ impl TrackedSiteIndex {
             return false;
         }
         let b0 = ((chrom_global_offset as usize) + (start as usize)) >> SITE_BLOCK_SHIFT;
-        let b1 = ((chrom_global_offset as usize) + (end.saturating_sub(1) as usize)) >> SITE_BLOCK_SHIFT;
+        let b1 =
+            ((chrom_global_offset as usize) + (end.saturating_sub(1) as usize)) >> SITE_BLOCK_SHIFT;
         for b in b0..=b1 {
             let wi = b >> 6;
             if wi < self.block_mask.len() && ((self.block_mask[wi] >> (b & 63)) & 1) != 0 {
@@ -313,13 +399,21 @@ impl TrackedSiteIndex {
                             if qi < qlen {
                                 let (b2, bq) = if !aln.is_rc {
                                     let b = base_to_2bit(raw_seq[qi]);
-                                    let q = raw_qual.get(qi).copied().unwrap_or(b'I').saturating_sub(33);
+                                    let q = raw_qual
+                                        .get(qi)
+                                        .copied()
+                                        .unwrap_or(b'I')
+                                        .saturating_sub(33);
                                     (b, q)
                                 } else {
                                     let ri = qlen - 1 - qi;
                                     let b = base_to_2bit(raw_seq[ri]);
                                     let comp = if b < 4 { 3 - b } else { 4 };
-                                    let q = raw_qual.get(ri).copied().unwrap_or(b'I').saturating_sub(33);
+                                    let q = raw_qual
+                                        .get(ri)
+                                        .copied()
+                                        .unwrap_or(b'I')
+                                        .saturating_sub(33);
                                     (comp, q)
                                 };
                                 if b2 < 4 && bq >= min_bq {
@@ -336,8 +430,7 @@ impl TrackedSiteIndex {
         }
     }
 
-    /// Pile up a concordant read pair onto `counts_map` with exact PE-overlap resolution
-    /// (overlapping bases at the same SNP take the higher-BQ mate once; discordant overlaps are skipped!).
+    /// Pile up a concordant read pair onto `counts_map` with exact PE-overlap resolution.
     #[allow(clippy::too_many_arguments)]
     pub fn pileup_paired_read(
         &self,
@@ -358,7 +451,6 @@ impl TrackedSiteIndex {
         if obs1.is_empty() && obs2.is_empty() {
             return;
         }
-        // O(1) lookup via `sites_by_idx` for ref/alt check
         let mut record_one = |sidx: u32, b2: u8, is_rc: bool| {
             if let Some(m) = self.sites_by_idx.get(sidx as usize) {
                 let entry = counts_map.entry(sidx).or_default();
@@ -378,7 +470,6 @@ impl TrackedSiteIndex {
             }
         };
 
-        // Resolve overlapping PE observations
         for &(s1, b1, q1, rc1) in &obs1 {
             if let Some(&(_, b2, q2, rc2)) = obs2.iter().find(|&&(s2, _, _, _)| s2 == s1) {
                 if b1 == b2 {
@@ -388,7 +479,6 @@ impl TrackedSiteIndex {
                         record_one(s1, b2, rc2);
                     }
                 }
-                // Discordant overlapping mates at the same base -> sequencing error, skip both!
             } else {
                 record_one(s1, b1, rc1);
             }
@@ -576,199 +666,8 @@ impl TrackedSiteIndex {
     }
 }
 
-/// Configuration for DNA chromatin cell-line authentication & contamination QC.
-#[derive(Clone, Debug)]
-pub struct FingerprintConfig {
-    /// Minimum depth at a fingerprint SNP (default `3`; auto-relaxes to `1` on shallow CUT&RUN when <30 sites hit).
-    pub min_dp: u32,
-    /// Minimum depth for high-confidence opposite-homozygote counting (default `6`).
-    pub min_hom_dp: u32,
-    pub seq_err: f64,
-    pub het_rho: f64,
-    pub min_sites_for_call: usize,
-    pub min_mixture_delta_bic: f64,
-    pub min_mixture_loci: usize,
-    pub min_mixture_alpha: f64,
-    pub top_k: usize,
-}
-
-impl Default for FingerprintConfig {
-    fn default() -> Self {
-        Self {
-            min_dp: 3,
-            min_hom_dp: 6,
-            seq_err: 0.003,
-            het_rho: 0.03,
-            min_sites_for_call: 15,
-            min_mixture_delta_bic: 20.0,
-            min_mixture_loci: 4,
-            min_mixture_alpha: 0.02,
-            top_k: 5,
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum FingerprintStatus {
-    ConfirmedMatch,
-    SameDonorSubline,
-    CrossContaminated,
-    NovelOrUnlisted,
-    InsufficientCoverage,
-}
-
-impl FingerprintStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ConfirmedMatch => "Confirmed_Match",
-            Self::SameDonorSubline => "Same_Donor_Subline",
-            Self::CrossContaminated => "Cross_Contaminated",
-            Self::NovelOrUnlisted => "Novel_or_Unlisted",
-            Self::InsufficientCoverage => "Insufficient_Coverage",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct CellLineMatch {
-    pub cell_line_idx: usize,
-    pub model_id: String,
-    pub name: String,
-    pub patient_id: String,
-    pub lineage: String,
-    pub synonyms: String,
-    pub lod_score: f64,
-    pub concordance: f64,
-    pub opp_hom_count: usize,
-    pub opp_hom_tested: usize,
-    pub opp_hom_rate: f64,
-    pub sites_compared: usize,
-}
-
-#[derive(Clone, Debug)]
-pub struct MixtureCall {
-    pub primary_model_id: String,
-    pub primary_name: String,
-    pub contaminant_model_id: String,
-    pub contaminant_name: String,
-    pub alpha: f64,
-    pub mixture_lod: f64,
-    pub delta_bic: f64,
-    pub supporting_loci: usize,
-    pub informative_loci: usize,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct RefFreeContamReport {
-    pub estimated_alpha: f64,
-    pub hom_sites_tested: usize,
-    pub hom_sites_with_minor: usize,
-    pub mean_hom_minor_frac: f64,
-}
-
-/// Xi/XTR-immune DNA genetic sex dosage report.
-#[derive(Clone, Debug)]
-pub struct DnaSexQcReport {
-    pub inferred_sex: &'static str,
-    pub auto_frags: u64,
-    pub chrx_non_par_frags: u64,
-    pub chry_msy_xdeg_frags: u64,
-    pub chrx_auto_ratio: f64,
-    pub chry_auto_ratio: f64,
-    pub chrx_het_snps: usize,
-    pub chrx_covered_snps: usize,
-    pub chrx_het_rate: f64,
-}
-
-impl Default for DnaSexQcReport {
-    fn default() -> Self {
-        Self {
-            inferred_sex: "Uncertain",
-            auto_frags: 0,
-            chrx_non_par_frags: 0,
-            chry_msy_xdeg_frags: 0,
-            chrx_auto_ratio: 0.0,
-            chry_auto_ratio: 0.0,
-            chrx_het_snps: 0,
-            chrx_covered_snps: 0,
-            chrx_het_rate: 0.0,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct SampleFingerprintReport {
-    pub status: FingerprintStatus,
-    pub effective_min_dp: u32,
-    pub sites_covered: usize,
-    pub total_fp_snps: usize,
-    pub top_matches: Vec<CellLineMatch>,
-    pub mixture: Option<MixtureCall>,
-    pub ref_free_contam: RefFreeContamReport,
-    pub sex_qc: DnaSexQcReport,
-}
-
-#[inline]
-fn ln_binom_coeff(n: u32, k: u32) -> f64 {
-    ln_gamma((n + 1) as f64) - ln_gamma((k + 1) as f64) - ln_gamma((n - k + 1) as f64)
-}
-
-#[inline]
-fn ln_binom_pmf(k: u32, n: u32, p: f64) -> f64 {
-    let pc = p.clamp(1e-9, 1.0 - 1e-9);
-    ln_binom_coeff(n, k) + (k as f64) * pc.ln() + ((n - k) as f64) * (1.0 - pc).ln()
-}
-
-/// Exact Beta-Binomial log-PMF parameterized by mean `mu` and overdispersion `rho`.
-#[inline]
-pub fn ln_betabinom_pmf(k: u32, n: u32, mu: f64, rho: f64) -> f64 {
-    if rho <= 1e-9 {
-        return ln_binom_pmf(k, n, mu);
-    }
-    let mu_c = mu.clamp(1e-9, 1.0 - 1e-9);
-    let m = (1.0 - rho) / rho;
-    let a = mu_c * m;
-    let b = (1.0 - mu_c) * m;
-    ln_binom_coeff(n, k)
-        + ln_gamma((k as f64) + a)
-        + ln_gamma(((n - k) as f64) + b)
-        - ln_gamma((n as f64) + a + b)
-        - ln_gamma(a)
-        - ln_gamma(b)
-        + ln_gamma(a + b)
-}
-
-#[inline]
-fn log_sum_exp2(a: f64, b: f64) -> f64 {
-    let m = a.max(b);
-    if !m.is_finite() {
-        return m;
-    }
-    m + ((a - m).exp() + (b - m).exp()).ln()
-}
-
-#[inline]
-fn log_sum_exp3(a: f64, b: f64, c: f64) -> f64 {
-    let m = a.max(b).max(c);
-    if !m.is_finite() {
-        return m;
-    }
-    m + ((a - m).exp() + (b - m).exp() + (c - m).exp()).ln()
-}
-
-/// Robust overdispersed Beta-Binomial log-likelihood with a 3% uniform LOH/genotyping-error floor
-/// (adapted from Spurfowl — immune to DP >= 1000 underflow and single-site LOH/CNA shifts).
-#[inline]
-fn robust_af_ll(k: u32, n: u32, expected_af: f64, rho: f64) -> f64 {
-    let ll_bb = ln_betabinom_pmf(k, n, expected_af, rho);
-    let ll_unif = -((n as f64) + 1.0).ln();
-    log_sum_exp2((0.97f64).ln() + ll_bb, (0.03f64).ln() + ll_unif)
-}
-
 /// Infer Xi/XTR-immune DNA sex directly from pre-aggregated `.didx` 100 kb bin counts
-/// (`counts_100k_mq20` for autosomal/non-PAR chrX bins and `counts_100k_mq30` for MSY chrY bins)
-/// plus optional non-PAR `chrX` het-SNP rescue. Avoids materializing `Vec<UniqueFragment>` on
-/// deep 500M+ Hi-C/Micro-C libraries.
+/// via [`genomics_qc::sex::classify_dna_sex`].
 pub fn infer_dna_sex_from_100k_bins(
     didx: &MmapDidx,
     counts_100k_mq20: &[u32],
@@ -812,23 +711,6 @@ pub fn infer_dna_sex_from_100k_bins(
         }
     }
 
-    let auto_rate = if auto_mb > 1.0 {
-        (auto_frags as f64) / auto_mb
-    } else {
-        0.0
-    };
-    let chrx_ratio = if auto_rate > 1e-9 && chrx_mb > 0.5 {
-        ((chrx_frags as f64) / chrx_mb) / auto_rate
-    } else {
-        0.0
-    };
-    let chry_ratio = if auto_rate > 1e-9 && chry_mb > 0.1 {
-        ((chry_frags as f64) / chry_mb) / auto_rate
-    } else {
-        0.0
-    };
-
-    // Non-PAR chrX het-SNP rescue (immune to Xi chromatin condensation in ATAC-seq!)
     let mut chrx_het = 0usize;
     let mut chrx_cov = 0usize;
     if let Some(tr) = tracked {
@@ -852,45 +734,23 @@ pub fn infer_dna_sex_from_100k_bins(
             }
         }
     }
-    let chrx_het_rate = if chrx_cov > 0 {
-        (chrx_het as f64) / (chrx_cov as f64)
-    } else {
-        0.0
-    };
 
-    let inferred_sex = if auto_frags < 500 || auto_mb < 1.0 {
-        "Uncertain"
-    } else if chry_ratio >= 0.12 && chry_frags >= 5 {
-        if chrx_ratio >= 0.85 && chrx_het >= 5 && chrx_het_rate >= 0.08 {
-            "XXY_or_Mixed_Sex"
-        } else {
-            "XY"
-        }
-    } else if chry_ratio >= 0.05 && chry_frags >= 5 {
-        "Mixed_Sex_or_ChrY_Loss"
-    } else if chrx_ratio >= 0.70 || (chrx_cov >= 15 && chrx_het_rate >= 0.08) {
-        "XX"
-    } else if chrx_ratio >= 0.45 {
-        "XX_or_X0"
-    } else {
-        "X0_or_Uncertain"
-    };
-
-    DnaSexQcReport {
-        inferred_sex,
+    classify_dna_sex(&DnaSexInput {
         auto_frags,
         chrx_non_par_frags: chrx_frags,
         chry_msy_xdeg_frags: chry_frags,
-        chrx_auto_ratio: chrx_ratio,
-        chry_auto_ratio: chry_ratio,
+        auto_eff_mb: if auto_mb > 1.0 { auto_mb } else { 0.0 },
+        chrx_eff_mb: if chrx_mb > 0.5 { chrx_mb } else { 0.0 },
+        chry_eff_mb: if chry_mb > 0.1 { chry_mb } else { 0.0 },
         chrx_het_snps: chrx_het,
         chrx_covered_snps: chrx_cov,
-        chrx_het_rate,
-    }
+        xist_tpm: None,
+        chry_tpm_sum: None,
+    })
 }
 
-/// Infer Xi/XTR-immune DNA sex from `.didx` 100 kb mappability-normalized bins (`BIN_FLAG_MSY_XDEG`,
-/// `BIN_FLAG_NON_PAR_X`, autosomal non-blacklist bins) plus optional non-PAR `chrX` het-SNP rescue.
+/// Infer Xi/XTR-immune DNA sex from `.didx` 100 kb mappability-normalized bins plus
+/// optional non-PAR `chrX` het-SNP rescue.
 pub fn infer_dna_sex(
     didx: &MmapDidx,
     sorted_frags: &[drongo_align::UniqueFragment],
@@ -903,7 +763,6 @@ pub fn infer_dna_sex(
         return DnaSexQcReport::default();
     }
 
-    // Group 100 kb bins by chrom_id for O(N) binning
     let mut bin_ranges = vec![(0usize, 0usize); chroms.len()];
     {
         let mut i = 0usize;
@@ -948,130 +807,8 @@ pub fn infer_dna_sex(
     infer_dna_sex_from_100k_bins(didx, &counts_mq20, &counts_mq30, tracked, site_counts)
 }
 
-/// Reference-free VerifyBamID-style 3-component `Contam_Alpha` MLE on homozygous common SNPs.
-pub fn estimate_ref_free_contamination(
-    tracked: &TrackedSiteIndex,
-    site_counts: &[TrackedSiteCounts],
-    seq_err: f64,
-) -> RefFreeContamReport {
-    let mut hom_sites: Vec<(u32, u32, f64)> = Vec::new(); // (minor, dp, pop_other_af)
-    let mut with_minor = 0usize;
-    let mut minor_frac_sum = 0.0f64;
-
-    for (_, m) in tracked.iter_all_sites() {
-        if m.is_chrx_non_par {
-            continue;
-        }
-        let c = site_counts
-            .get(m.site_idx as usize)
-            .copied()
-            .unwrap_or_default();
-        let dp = c.depth();
-        if dp < 10 {
-            continue;
-        }
-        let alt = c.alt_total();
-        let vaf = (alt as f64) / (dp as f64);
-        let maf = (m.maf as f64).clamp(0.05, 0.50);
-        if vaf <= 0.25 {
-            if alt >= 2 && vaf >= 0.02 {
-                with_minor += 1;
-            }
-            minor_frac_sum += vaf;
-            hom_sites.push((alt, dp, maf));
-        } else if vaf >= 0.75 {
-            let minor = dp - alt;
-            let mf = (minor as f64) / (dp as f64);
-            if minor >= 2 && mf >= 0.02 {
-                with_minor += 1;
-            }
-            minor_frac_sum += mf;
-            hom_sites.push((minor, dp, 1.0 - maf));
-        }
-    }
-
-    let n_tested = hom_sites.len();
-    if n_tested < 10 {
-        return RefFreeContamReport {
-            estimated_alpha: 0.0,
-            hom_sites_tested: n_tested,
-            hom_sites_with_minor: with_minor,
-            mean_hom_minor_frac: if n_tested > 0 {
-                minor_frac_sum / (n_tested as f64)
-            } else {
-                0.0
-            },
-        };
-    }
-
-    let eps = seq_err.clamp(0.001, 0.01);
-    let eval_ll = |alpha: f64| -> f64 {
-        let mut ll = 0.0f64;
-        for &(minor, dp, p_other) in &hom_sites {
-            let q = 1.0 - p_other;
-            // Contaminant genotype at a homozygous host site: 0, 1, or 2 copies of the minor allele
-            let p0 = eps;
-            let p1 = (0.5 * alpha + (1.0 - 0.5 * alpha) * eps).clamp(eps, 0.5);
-            let p2 = (alpha + (1.0 - alpha) * eps).clamp(eps, 0.5);
-            let l0 = (q * q).ln() + ln_binom_pmf(minor, dp, p0);
-            let l1 = (2.0 * p_other * q).ln() + ln_binom_pmf(minor, dp, p1);
-            let l2 = (p_other * p_other).ln() + ln_binom_pmf(minor, dp, p2);
-            ll += log_sum_exp3(l0, l1, l2);
-        }
-        ll
-    };
-
-    // Coarse grid over [0.0, 0.50] followed by local refinement
-    let mut best_a = 0.0f64;
-    let mut best_ll = eval_ll(0.0);
-    for step in 1..=50 {
-        let a = (step as f64) * 0.01;
-        let ll = eval_ll(a);
-        if ll > best_ll {
-            best_ll = ll;
-            best_a = a;
-        }
-    }
-    let lo = (best_a - 0.01).max(0.0);
-    let hi = (best_a + 0.01).min(0.50);
-    for step in 0..=20 {
-        let a = lo + (hi - lo) * (step as f64) / 20.0;
-        let ll = eval_ll(a);
-        if ll > best_ll {
-            best_ll = ll;
-            best_a = a;
-        }
-    }
-
-    // Require meaningful likelihood gain over alpha=0 (prevents noise floor from reporting 0.5%)
-    let ll0 = eval_ll(0.0);
-    if best_ll - ll0 < 3.0 {
-        best_a = 0.0;
-    }
-
-    RefFreeContamReport {
-        estimated_alpha: best_a,
-        hom_sites_tested: n_tested,
-        hom_sites_with_minor: with_minor,
-        mean_hom_minor_frac: minor_frac_sum / (n_tested as f64),
-    }
-}
-
-#[derive(Copy, Clone, Debug)]
-struct FpObsSite {
-    fp_idx: usize,
-    k_alt: u32,
-    dp: u32,
-    ll_homref: f64,
-    ll_het: f64,
-    ll_homalt: f64,
-    ll_null: f64,
-    ll_null_bb: f64,
-}
-
-/// Authenticate a chromatin DNA library against `.lann`/`.sann` DepMap/CCLE cell lines,
-/// run Spurfowl-hardened 2-line BIC mixture deconvolution, VerifyBamID ref-free `Contam_Alpha`,
-/// and Xi/XTR-immune DNA sex dosage.
+/// Authenticate a chromatin DNA library against `.lann`/`.sann` DepMap/CCLE cell lines
+/// using [`genomics_qc::fingerprint::authenticate_sample`].
 pub fn authenticate_sample(
     didx: &MmapDidx,
     ann: &MmapAnn,
@@ -1085,7 +822,7 @@ pub fn authenticate_sample(
 }
 
 /// Authenticate a sample against a `.lann`/`.sann` cell-line panel using a pre-computed
-/// `DnaSexQcReport` (e.g. from streaming 100 kb bins in 3D Hi-C/Micro-C pipelines).
+/// [`DnaSexQcReport`] via [`genomics_qc::fingerprint::authenticate_sample_with_contam_sites`].
 pub fn authenticate_sample_with_sex(
     ann: &MmapAnn,
     tracked: &TrackedSiteIndex,
@@ -1093,714 +830,49 @@ pub fn authenticate_sample_with_sex(
     sex_qc: DnaSexQcReport,
     cfg: &FingerprintConfig,
 ) -> SampleFingerprintReport {
-    let ref_free_contam = estimate_ref_free_contamination(tracked, site_counts, cfg.seq_err);
-    let fp_snps = ann.fp_snps();
-    let total_fp_snps = fp_snps.len();
-    let cell_lines = ann.cell_lines();
-
-    // Auto-adapt min_dp down to 1 on ultra-shallow libraries (e.g. <200k IgG/HA CUT&RUN)
-    let count_at_dp = |min_dp: u32| -> usize {
-        tracked
-            .fp_idx_to_site
-            .iter()
-            .filter(|&&opt| {
-                opt.is_some_and(|si| {
-                    site_counts
-                        .get(si as usize)
-                        .map_or(0, |c| c.depth())
-                        >= min_dp
-                })
-            })
-            .count()
-    };
-    let effective_min_dp = if count_at_dp(cfg.min_dp) >= cfg.min_sites_for_call.max(30) {
-        cfg.min_dp
-    } else if cfg.min_dp > 1 && count_at_dp(1) >= cfg.min_sites_for_call {
-        1
-    } else {
-        cfg.min_dp
-    };
-
-    let eps = cfg.seq_err.clamp(0.001, 0.01);
-    let mut sites: Vec<FpObsSite> = Vec::new();
-    for (fi, fp) in fp_snps.iter().enumerate() {
-        let Some(sidx) = tracked.fp_idx_to_site[fi] else {
-            continue;
-        };
-        let c = site_counts
-            .get(sidx as usize)
-            .copied()
-            .unwrap_or_default();
-        let dp = c.depth();
-        if dp < effective_min_dp {
-            continue;
-        }
-        let k = c.alt_total();
-        let maf = (fp.maf as f64).clamp(0.05, 0.50);
-        let q = 1.0 - maf;
-
-        // Primary LOD log-likelihoods (overdispersed Beta-Binomial + 3% uniform LOH floor)
-        let ll_rr = robust_af_ll(k, dp, eps, 0.015);
-        let ll_ra = robust_af_ll(k, dp, 0.5, cfg.het_rho);
-        let ll_aa = robust_af_ll(k, dp, 1.0 - eps, 0.015);
-
-        let ll_homref = log_sum_exp3((0.985f64).ln() + ll_rr, (0.010f64).ln() + ll_ra, (0.005f64).ln() + ll_aa);
-        let ll_het = log_sum_exp3((0.06f64).ln() + ll_rr, (0.88f64).ln() + ll_ra, (0.06f64).ln() + ll_aa);
-        let ll_homalt = log_sum_exp3((0.005f64).ln() + ll_rr, (0.010f64).ln() + ll_ra, (0.985f64).ln() + ll_aa);
-
-        let ll_null = log_sum_exp3(
-            (q * q).ln() + ll_rr,
-            (2.0 * maf * q).ln() + ll_ra,
-            (maf * maf).ln() + ll_aa,
-        );
-        let ll_null_bb = log_sum_exp3(
-            (q * q).ln() + robust_af_ll(k, dp, eps, cfg.het_rho),
-            (2.0 * maf * q).ln() + robust_af_ll(k, dp, 0.5, cfg.het_rho),
-            (maf * maf).ln() + robust_af_ll(k, dp, 1.0 - eps, cfg.het_rho),
-        );
-
-        sites.push(FpObsSite {
-            fp_idx: fi,
-            k_alt: k,
-            dp,
-            ll_homref,
-            ll_het,
-            ll_homalt,
-            ll_null,
-            ll_null_bb,
-        });
-    }
-
-    let sites_covered = sites.len();
-    if sites_covered < cfg.min_sites_for_call || cell_lines.is_empty() {
-        return SampleFingerprintReport {
-            status: FingerprintStatus::InsufficientCoverage,
-            effective_min_dp,
-            sites_covered,
-            total_fp_snps,
-            top_matches: Vec::new(),
-            mixture: None,
-            ref_free_contam,
-            sex_qc,
-        };
-    }
-
-    let ln10 = 10.0_f64.ln();
-    let mut scored: Vec<CellLineMatch> = (0..cell_lines.len())
-        .into_par_iter()
-        .filter_map(|ci| {
-            let mut lod_nat = 0.0f64;
-            let mut compared = 0usize;
-            let mut concordant = 0usize;
-            let mut opp_hom = 0usize;
-            let mut opp_tested = 0usize;
-
-            for s in &sites {
-                let gt = ann.cell_line_genotype(ci, s.fp_idx);
-                let ll = match gt {
-                    CellLineGenotype::HomRef => s.ll_homref,
-                    CellLineGenotype::Het => s.ll_het,
-                    CellLineGenotype::HomAlt => s.ll_homalt,
-                    CellLineGenotype::Missing => continue,
-                };
-                lod_nat += ll - s.ll_null;
-                compared += 1;
-
-                let vaf = (s.k_alt as f64) / (s.dp as f64);
-                let is_conc_dna = match gt {
-                    CellLineGenotype::HomRef => vaf <= 0.15,
-                    CellLineGenotype::HomAlt => vaf >= 0.85,
-                    CellLineGenotype::Het => s.dp < 6 || (0.10..=0.90).contains(&vaf),
-                    CellLineGenotype::Missing => false,
-                };
-                if is_conc_dna {
-                    concordant += 1;
-                }
-                if s.dp >= cfg.min_hom_dp
-                    && matches!(gt, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-                {
-                    opp_tested += 1;
-                    if (gt == CellLineGenotype::HomRef && vaf >= 0.85)
-                        || (gt == CellLineGenotype::HomAlt && vaf <= 0.15)
-                    {
-                        opp_hom += 1;
-                    }
-                }
-            }
-            if compared == 0 {
-                return None;
-            }
-            let cl = &cell_lines[ci];
-            Some(CellLineMatch {
-                cell_line_idx: ci,
-                model_id: ann.get_str(cl.model_id).to_owned(),
-                name: ann.get_str(cl.name).to_owned(),
-                patient_id: ann.get_str(cl.patient_id).to_owned(),
-                lineage: ann.get_str(cl.lineage).to_owned(),
-                synonyms: ann.get_str(cl.synonyms).to_owned(),
-                lod_score: lod_nat / ln10,
-                concordance: (concordant as f64) / (compared as f64),
-                opp_hom_count: opp_hom,
-                opp_hom_tested: opp_tested,
-                opp_hom_rate: if opp_tested > 0 {
-                    (opp_hom as f64) / (opp_tested as f64)
-                } else {
-                    0.0
-                },
-                sites_compared: compared,
-            })
-        })
-        .collect();
-
-    scored.sort_unstable_by(|a, b| {
-        b.lod_score
-            .total_cmp(&a.lod_score)
-            .then_with(|| a.model_id.cmp(&b.model_id))
-    });
-
-    // Spurfowl-hardened 2-line cross-contamination mixture deconvolution against top-2 primaries
-    let mixture = solve_mixture_top2(ann, &scored, &sites, cfg);
-    scored.truncate(cfg.top_k.max(1));
-
-    let min_lod_confirm = if sites_covered >= 30 { 10.0 } else { 5.0 };
-    let status = if let Some(top) = scored.first() {
-        if mixture.is_some() {
-            FingerprintStatus::CrossContaminated
-        } else if top.lod_score < min_lod_confirm || top.opp_hom_rate > 0.08 {
-            FingerprintStatus::NovelOrUnlisted
-        } else if let Some(second) = scored.get(1) {
-            if !top.patient_id.is_empty()
-                && top.patient_id == second.patient_id
-                && (top.lod_score - second.lod_score) < 10.0
-            {
-                FingerprintStatus::SameDonorSubline
-            } else {
-                FingerprintStatus::ConfirmedMatch
-            }
-        } else {
-            FingerprintStatus::ConfirmedMatch
-        }
-    } else {
-        FingerprintStatus::NovelOrUnlisted
-    };
-
-    SampleFingerprintReport {
-        status,
-        effective_min_dp,
-        sites_covered,
-        total_fp_snps,
-        top_matches: scored,
-        mixture,
-        ref_free_contam,
-        sex_qc,
-    }
-}
-
-#[inline]
-fn gt_dosage(g: CellLineGenotype) -> Option<f64> {
-    match g {
-        CellLineGenotype::HomRef => Some(0.0),
-        CellLineGenotype::Het => Some(0.5),
-        CellLineGenotype::HomAlt => Some(1.0),
-        CellLineGenotype::Missing => None,
-    }
-}
-
-fn solve_mixture_top2(
-    ann: &MmapAnn,
-    scored: &[CellLineMatch],
-    sites: &[FpObsSite],
-    cfg: &FingerprintConfig,
-) -> Option<MixtureCall> {
-    if scored.len() < 2 || sites.len() < 20 {
-        return None;
-    }
-    let eps = cfg.seq_err.clamp(0.001, 0.01);
-    let rho = cfg.het_rho;
-    let ln10 = 10.0_f64.ln();
-
-    // Check minor-allele homozygous sites on top line BEFORE skipping pure lines
-    let top_ci = scored[0].cell_line_idx;
-    let top_minor_hom = sites
-        .iter()
-        .filter(|s| {
-            let vaf = (s.k_alt as f64) / (s.dp as f64);
-            match ann.cell_line_genotype(top_ci, s.fp_idx) {
-                CellLineGenotype::HomRef => s.k_alt >= 2 && vaf >= 0.03,
-                CellLineGenotype::HomAlt => (s.dp - s.k_alt) >= 2 && (1.0 - vaf) >= 0.03,
-                _ => false,
-            }
-        })
-        .count();
-    if scored[0].lod_score >= 10.0
-        && scored[0].concordance >= 0.96
-        && scored[0].opp_hom_count == 0
-        && top_minor_hom < cfg.min_mixture_loci
-    {
-        return None;
-    }
-
-    let n_prim = scored.len().min(2);
-    let n_lines = ann.cell_lines().len();
-    let mut best: Option<MixtureCall> = None;
-
-    for prim in scored.iter().take(n_prim) {
-        if prim.lod_score <= 0.0 {
-            continue;
-        }
-        let cl_a = prim.cell_line_idx;
-        // Collect homozygous-of-A sites carrying minor-allele support
-        let mut a_hom_minor: Vec<(&FpObsSite, CellLineGenotype)> = Vec::new();
-        for s in sites {
-            let ga = ann.cell_line_genotype(cl_a, s.fp_idx);
-            let vaf = (s.k_alt as f64) / (s.dp as f64);
-            match ga {
-                CellLineGenotype::HomRef if s.k_alt >= 2 && vaf >= 0.03 => {
-                    a_hom_minor.push((s, ga));
-                }
-                CellLineGenotype::HomAlt if (s.dp - s.k_alt) >= 2 && (1.0 - vaf) >= 0.03 => {
-                    a_hom_minor.push((s, ga));
-                }
-                _ => {}
-            }
-        }
-        if a_hom_minor.len() < cfg.min_mixture_loci {
-            continue;
-        }
-
-        // Baseline single-line Beta-Binomial LL under the SAME robust_af_ll model
-        let mut ll_single_a = 0.0f64;
-        let mut ll_null_a = 0.0f64;
-        let mut n_a = 0usize;
-        for s in sites {
-            let Some(da) = gt_dosage(ann.cell_line_genotype(cl_a, s.fp_idx)) else {
+    let panel = AnnFingerprintPanel(ann);
+    let fp_counts = tracked.project_fp_site_counts(site_counts);
+    // When using a compact FP panel (e.g., Loris 180-SNP `.lann`) on sparse chromatin peaks,
+    // broaden VerifyBamID `Contam_Alpha` MLE across all tracked autosomal common-BAF gnomAD SNPs (`dp >= 10`).
+    let contam_min_dp = cfg.min_hom_dp.max(10);
+    let mut contam_sites: Vec<(f32, SiteCounts)> = Vec::new();
+    if tracked.num_sites > tracked.num_fp_sites {
+        for (_, m) in tracked.iter_all_sites() {
+            if m.is_chrx_non_par {
                 continue;
-            };
-            let af0 = da.clamp(eps, 1.0 - eps);
-            ll_single_a += robust_af_ll(s.k_alt, s.dp, af0, rho);
-            ll_null_a += s.ll_null_bb;
-            n_a += 1;
-        }
-        if n_a < 20 {
-            continue;
-        }
-        let bic_pen = 2.0 * (n_a as f64).ln();
-
-        // Screen all DB lines as partner B in parallel!
-        let cand_b: Option<MixtureCall> = (0..n_lines)
-            .into_par_iter()
-            .filter(|&cl_b| cl_b != cl_a)
-            .filter_map(|cl_b| {
-                // Fast pre-filter: B must explain at least `min_mixture_loci` of A's minor-allele hom sites!
-                let mut supporting = 0usize;
-                for &(s, ga) in &a_hom_minor {
-                    let gb = ann.cell_line_genotype(cl_b, s.fp_idx);
-                    if gb != CellLineGenotype::Missing && gb != ga {
-                        supporting += 1;
-                    }
+            }
+            if let Some(&sc) = site_counts.get(m.site_idx as usize) {
+                if sc.depth() >= contam_min_dp {
+                    contam_sites.push((m.maf, sc.as_site_counts()));
                 }
-                if supporting < cfg.min_mixture_loci {
-                    return None;
-                }
-
-                // Evaluate coarse alpha grid in [0.02, 0.50]
-                let eval_pair = |alpha: f64| -> (f64, usize, usize) {
-                    let mut ll = 0.0f64;
-                    let mut compared = 0usize;
-                    let mut informative = 0usize;
-                    for s in sites {
-                        let Some(da) = gt_dosage(ann.cell_line_genotype(cl_a, s.fp_idx)) else {
-                            continue;
-                        };
-                        let db = gt_dosage(ann.cell_line_genotype(cl_b, s.fp_idx)).unwrap_or(da);
-                        if (da - db).abs() > 0.01 && (da == 0.0 || da == 1.0) {
-                            informative += 1;
-                        }
-                        let af = ((1.0 - alpha) * da + alpha * db).clamp(eps, 1.0 - eps);
-                        ll += robust_af_ll(s.k_alt, s.dp, af, rho);
-                        compared += 1;
-                    }
-                    (ll, compared, informative)
-                };
-
-                let mut best_a = cfg.min_mixture_alpha;
-                let mut best_ll = f64::NEG_INFINITY;
-                let mut best_inf = 0usize;
-                for step in 1..=25 {
-                    let a = (step as f64) * 0.02;
-                    if a < cfg.min_mixture_alpha {
-                        continue;
-                    }
-                    let (ll, _, inf) = eval_pair(a);
-                    if ll > best_ll {
-                        best_ll = ll;
-                        best_a = a;
-                        best_inf = inf;
-                    }
-                }
-                // Refine locally
-                let lo = (best_a - 0.02).max(cfg.min_mixture_alpha);
-                let hi = (best_a + 0.02).min(0.50);
-                for step in 0..=8 {
-                    let a = lo + (hi - lo) * (step as f64) / 8.0;
-                    let (ll, _, inf) = eval_pair(a);
-                    if ll > best_ll {
-                        best_ll = ll;
-                        best_a = a;
-                        best_inf = inf;
-                    }
-                }
-
-                let delta_bic = 2.0 * (best_ll - ll_single_a) - bic_pen;
-                let mix_lod = (best_ll - ll_null_a) / ln10;
-                if delta_bic < cfg.min_mixture_delta_bic || mix_lod < 5.0 {
-                    return None;
-                }
-                let cl_b_rec = &ann.cell_lines()[cl_b];
-                Some(MixtureCall {
-                    primary_model_id: prim.model_id.clone(),
-                    primary_name: prim.name.clone(),
-                    contaminant_model_id: ann.get_str(cl_b_rec.model_id).to_owned(),
-                    contaminant_name: ann.get_str(cl_b_rec.name).to_owned(),
-                    alpha: best_a,
-                    mixture_lod: mix_lod,
-                    delta_bic,
-                    supporting_loci: supporting,
-                    informative_loci: best_inf,
-                })
-            })
-            .reduce_with(|x, y| {
-                if x.delta_bic >= y.delta_bic {
-                    x
-                } else {
-                    y
-                }
-            });
-
-        if let Some(m) = cand_b {
-            if best.as_ref().is_none_or(|b| m.delta_bic > b.delta_bic) {
-                best = Some(m);
             }
         }
     }
-    best
+    let contam_opt = (!contam_sites.is_empty()).then_some(contam_sites.as_slice());
+    genomics_qc::fingerprint::authenticate_sample_with_contam_sites(
+        &panel,
+        &fp_counts,
+        contam_opt,
+        cfg,
+        Some(sex_qc),
+    )
 }
 
-/// Emit 100% Loris-compatible `<prefix>.fp_sites.tsv.gz` (`Chrom\tPos\tGT\tVAF\tDP`) for
-/// cross-assay scatter/gather kinship merging (`drongo cohort-merge` AND `loris cohort-merge`).
+/// Emit 100% Loris-compatible `<prefix>.fp_sites.tsv.gz` (`Chrom\tPos\tGT\tVAF\tDP`) via
+/// [`genomics_qc::fingerprint::write_fp_sites_tsv_gz`].
 pub fn write_fp_sites_tsv_gz(
     path: &Path,
-    didx: &MmapDidx,
+    _didx: &MmapDidx,
     ann: &MmapAnn,
     tracked: &TrackedSiteIndex,
     site_counts: &[TrackedSiteCounts],
     min_dp: u32,
 ) -> Result<usize> {
-    let f = File::create(path).map_err(|e| DrongoError::io_path(path, e))?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
-    writeln!(w, "Chrom\tPos\tGT\tVAF\tDP")?;
-    let fp_snps = ann.fp_snps();
-    let chroms = didx.chroms();
-    let mut written = 0usize;
-
-    for (fi, fp) in fp_snps.iter().enumerate() {
-        let Some(sidx) = tracked.fp_idx_to_site[fi] else {
-            continue;
-        };
-        let c = site_counts
-            .get(sidx as usize)
-            .copied()
-            .unwrap_or_default();
-        let dp = c.depth();
-        if dp < min_dp {
-            continue;
-        }
-        let vaf = (c.alt_total() as f64) / (dp as f64);
-        let gt_code: u8 = if vaf <= 0.10 {
-            0
-        } else if (0.20..=0.80).contains(&vaf) {
-            1
-        } else if vaf >= 0.85 {
-            2
-        } else {
-            continue;
-        };
-        let cname = ann
-            .chrom_names()
-            .get(fp.chrom_id as usize)
-            .map(String::as_str)
-            .unwrap_or_else(|| {
-                tracked
-                    .iter_all_sites()
-                    .find(|(_, m)| m.site_idx == sidx)
-                    .map(|(cid, _)| didx.get_str(chroms[cid as usize].name))
-                    .unwrap_or("chr1")
-            });
-        writeln!(w, "{cname}\t{}\t{gt_code}\t{vaf:.4}\t{dp}", fp.pos)?;
-        written += 1;
-    }
-    w.flush()?;
-    Ok(written)
-}
-
-/// Write human- and machine-readable `<prefix>.fingerprint.tsv`.
-pub fn write_fingerprint_tsv(
-    path: &Path,
-    sample_name: &str,
-    rep: &SampleFingerprintReport,
-) -> Result<()> {
-    let f = File::create(path).map_err(|e| DrongoError::io_path(path, e))?;
-    let mut w = BufWriter::new(f);
-    writeln!(w, "#Sample\t{sample_name}")?;
-    writeln!(w, "#Status\t{}", rep.status.as_str())?;
-    writeln!(
-        w,
-        "#Sites_Covered\t{}/{} (min_dp={})",
-        rep.sites_covered, rep.total_fp_snps, rep.effective_min_dp
-    )?;
-    writeln!(
-        w,
-        "#RefFree_Contam_Alpha\t{:.4} (hom_tested={} hom_minor={} mean_minor={:.4})",
-        rep.ref_free_contam.estimated_alpha,
-        rep.ref_free_contam.hom_sites_tested,
-        rep.ref_free_contam.hom_sites_with_minor,
-        rep.ref_free_contam.mean_hom_minor_frac
-    )?;
-    writeln!(
-        w,
-        "#Inferred_Sex\t{} (chrX_ratio={:.3} chrY_ratio={:.4} chrY_MSY_frags={} chrX_het={}/{} [{:.3}])",
-        rep.sex_qc.inferred_sex,
-        rep.sex_qc.chrx_auto_ratio,
-        rep.sex_qc.chry_auto_ratio,
-        rep.sex_qc.chry_msy_xdeg_frags,
-        rep.sex_qc.chrx_het_snps,
-        rep.sex_qc.chrx_covered_snps,
-        rep.sex_qc.chrx_het_rate
-    )?;
-    if let Some(ref mix) = rep.mixture {
-        writeln!(
-            w,
-            "#Mixture_Call\t{} ({}) + {:.1}% {} ({}) | deltaBIC={:.1} LOD={:.1} support={}/{}",
-            mix.primary_name,
-            mix.primary_model_id,
-            mix.alpha * 100.0,
-            mix.contaminant_name,
-            mix.contaminant_model_id,
-            mix.delta_bic,
-            mix.mixture_lod,
-            mix.supporting_loci,
-            mix.informative_loci
-        )?;
-    } else {
-        writeln!(w, "#Mixture_Call\tNone")?;
-    }
-    writeln!(
-        w,
-        "Rank\tModel_ID\tCell_Line\tPatient_ID\tLineage\tLOD_Score\tConcordance\tOpp_Hom\tOpp_Hom_Tested\tOpp_Hom_Rate\tSites_Compared"
-    )?;
-    for (i, m) in rep.top_matches.iter().enumerate() {
-        writeln!(
-            w,
-            "{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.4}\t{}\t{}\t{:.4}\t{}",
-            i + 1,
-            m.model_id,
-            m.name,
-            if m.patient_id.is_empty() { "." } else { &m.patient_id },
-            if m.lineage.is_empty() { "." } else { &m.lineage },
-            m.lod_score,
-            m.concordance,
-            m.opp_hom_count,
-            m.opp_hom_tested,
-            m.opp_hom_rate,
-            m.sites_compared
-        )?;
-    }
-    w.flush()?;
-    Ok(())
-}
-
-// ============================================================================
-// Cross-Assay Cohort Kinship & Summary (`drongo cohort-merge`, 100% Loris-compat)
-// ============================================================================
-
-#[derive(Clone, Debug)]
-pub struct SampleGenotypeVector {
-    pub sample_name: String,
-    pub assay_hint: String,
-    pub calls: FxHashMap<u64, (CellLineGenotype, f32, u32)>,
-}
-
-#[derive(Clone, Debug)]
-pub struct PairwiseKinshipRow {
-    pub sample_a: String,
-    pub sample_b: String,
-    pub shared_sites: usize,
-    pub concordant_sites: usize,
-    pub concordance: f64,
-    pub hom_both_count: usize,
-    pub opp_hom_count: usize,
-    pub opp_hom_rate: f64,
-    pub relationship: &'static str,
-}
-
-/// Exact Loris-identical monotonic donor-identity classifier.
-pub fn classify_cohort_relationship(
-    shared_sites: usize,
-    hom_both_count: usize,
-    concordance: f64,
-    opp_hom_count: usize,
-    opp_hom_rate: f64,
-) -> &'static str {
-    if shared_sites < 20 || hom_both_count == 0 {
-        return "Insufficient_Overlap";
-    }
-    let swap_supported = opp_hom_rate >= 0.05 && (hom_both_count >= 25 || opp_hom_count >= 2);
-    if swap_supported || concordance < 0.50 {
-        "Distinct"
-    } else if opp_hom_rate <= 0.02 && concordance >= 0.88 {
-        "Same_Donor_or_CellLine"
-    } else {
-        "Related_or_Contaminated"
-    }
-}
-
-/// Read either a Drongo or Loris `.fp_sites.tsv.gz` (or plain TSV) into a `SampleGenotypeVector`.
-pub fn read_fp_sites_tsv_gz(
-    path: &Path,
-    sample_name: impl Into<String>,
-    assay_hint: impl Into<String>,
-    chrom_intern: &mut FxHashMap<String, u32>,
-    min_dp: u32,
-) -> Result<SampleGenotypeVector> {
-    let f = File::open(path).map_err(|e| DrongoError::io_path(path, e))?;
-    let mut rdr = BufReader::with_capacity(256 * 1024, f);
-    let buf = rdr.fill_buf().map_err(|e| DrongoError::io_path(path, e))?;
-    let is_gz = buf.len() >= 2 && buf[0] == 0x1F && buf[1] == 0x8B;
-    let mut br: Box<dyn BufRead> = if is_gz {
-        Box::new(BufReader::new(MultiGzDecoder::new(rdr)))
-    } else {
-        Box::new(rdr)
-    };
-
-    let mut calls = FxHashMap::default();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if br.read_line(&mut line)? == 0 {
-            break;
-        }
-        let s = line.trim();
-        if s.is_empty() || s.starts_with('#') || s.starts_with("Chrom\t") {
-            continue;
-        }
-        let mut it = s.split('\t');
-        let (Some(chrom), Some(pos_s), Some(gt_s), Some(vaf_s), Some(dp_s)) =
-            (it.next(), it.next(), it.next(), it.next(), it.next())
-        else {
-            continue;
-        };
-        let (Ok(pos), Ok(dp)) = (pos_s.parse::<u32>(), dp_s.parse::<u32>()) else {
-            continue;
-        };
-        if dp < min_dp {
-            continue;
-        }
-        let gt = match gt_s {
-            "0" => CellLineGenotype::HomRef,
-            "1" => CellLineGenotype::Het,
-            "2" => CellLineGenotype::HomAlt,
-            _ => continue,
-        };
-        let vaf = vaf_s.parse::<f32>().unwrap_or(0.0);
-        let canon = canonical_chrom_loris(chrom);
-        let cid = if let Some(&id) = chrom_intern.get(&canon) {
-            id
-        } else {
-            let id = chrom_intern.len() as u32;
-            chrom_intern.insert(canon, id);
-            id
-        };
-        let key = ((cid as u64) << 32) | (pos as u64);
-        calls.insert(key, (gt, vaf, dp));
-    }
-    Ok(SampleGenotypeVector {
-        sample_name: sample_name.into(),
-        assay_hint: assay_hint.into(),
-        calls,
-    })
-}
-
-pub fn compute_cohort_pairwise_kinship(samples: &[SampleGenotypeVector]) -> Vec<PairwiseKinshipRow> {
-    (0..samples.len())
-        .into_par_iter()
-        .map(|i| {
-            let a = &samples[i];
-            let mut local = Vec::with_capacity(samples.len().saturating_sub(i + 1));
-            for b in &samples[i + 1..] {
-                let (small, large) = if a.calls.len() <= b.calls.len() {
-                    (&a.calls, &b.calls)
-                } else {
-                    (&b.calls, &a.calls)
-                };
-                let mut shared = 0usize;
-                let mut concordant = 0usize;
-                let mut opp_hom = 0usize;
-                let mut hom_both = 0usize;
-                for (&k, &(ga, _, _)) in small {
-                    let Some(&(gb, _, _)) = large.get(&k) else {
-                        continue;
-                    };
-                    if ga == CellLineGenotype::Missing || gb == CellLineGenotype::Missing {
-                        continue;
-                    }
-                    shared += 1;
-                    if ga == gb {
-                        concordant += 1;
-                    }
-                    if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-                        && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-                    {
-                        hom_both += 1;
-                        if ga != gb {
-                            opp_hom += 1;
-                        }
-                    }
-                }
-                let concordance = if shared > 0 {
-                    (concordant as f64) / (shared as f64)
-                } else {
-                    0.0
-                };
-                let opp_hom_rate = if hom_both > 0 {
-                    (opp_hom as f64) / (hom_both as f64)
-                } else {
-                    0.0
-                };
-                let relationship = classify_cohort_relationship(
-                    shared,
-                    hom_both,
-                    concordance,
-                    opp_hom,
-                    opp_hom_rate,
-                );
-                local.push(PairwiseKinshipRow {
-                    sample_a: a.sample_name.clone(),
-                    sample_b: b.sample_name.clone(),
-                    shared_sites: shared,
-                    concordant_sites: concordant,
-                    concordance,
-                    hom_both_count: hom_both,
-                    opp_hom_count: opp_hom,
-                    opp_hom_rate,
-                    relationship,
-                });
-            }
-            local
-        })
-        .collect::<Vec<Vec<PairwiseKinshipRow>>>()
-        .into_iter()
-        .flatten()
-        .collect()
+    let panel = AnnFingerprintPanel(ann);
+    let fp_counts = tracked.project_fp_site_counts(site_counts);
+    Ok(genomics_qc::fingerprint::write_fp_sites_tsv_gz(
+        path, &panel, &fp_counts, min_dp,
+    )?)
 }
 
 /// Summary stats returned by `run_cohort_merge`.
@@ -1846,7 +918,6 @@ pub fn run_cohort_merge(
         }
     }
 
-    // Collect all `*.fp_sites.tsv.gz` (and `.fp_sites.tsv`) files deterministically
     let mut fp_files: Vec<PathBuf> = Vec::new();
     for inp in inputs {
         if inp.is_dir() {
@@ -1911,30 +982,7 @@ pub fn run_cohort_merge(
 
     let rows = compute_cohort_pairwise_kinship(&samples);
     let kin_path = PathBuf::from(format!("{}.cohort_kinship.tsv", out_prefix.display()));
-    {
-        let f = File::create(&kin_path).map_err(|e| DrongoError::io_path(&kin_path, e))?;
-        let mut w = BufWriter::new(f);
-        writeln!(
-            w,
-            "Sample_A\tSample_B\tShared_Sites\tConcordant_Sites\tConcordance\tHom_Both\tOpp_Hom\tOpp_Hom_Rate\tRelationship"
-        )?;
-        for r in &rows {
-            writeln!(
-                w,
-                "{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{}",
-                r.sample_a,
-                r.sample_b,
-                r.shared_sites,
-                r.concordant_sites,
-                r.concordance,
-                r.hom_both_count,
-                r.opp_hom_count,
-                r.opp_hom_rate,
-                r.relationship
-            )?;
-        }
-        w.flush()?;
-    }
+    write_kinship_tsv(&kin_path, &rows)?;
 
     let sum_path = PathBuf::from(format!("{}.cohort_summary.tsv", out_prefix.display()));
     {
@@ -1949,7 +997,6 @@ pub fn run_cohort_merge(
             let qc_kv = read_kv_tsv(&PathBuf::from(format!("{}.qc.tsv", prefix.display())));
             let cqc_kv = read_kv_tsv(&PathBuf::from(format!("{}.chromatin_qc.tsv", prefix.display())));
 
-            // Parse top hit row (first non-#, non-header row in .fingerprint.tsv)
             let mut top_line = "NA".to_owned();
             let mut top_lod = "NA".to_owned();
             if let Ok(ff) = File::open(format!("{}.fingerprint.tsv", prefix.display())) {
@@ -2023,6 +1070,8 @@ pub fn run_cohort_merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
 
     #[test]
     fn test_cohort_kinship_same_donor_and_swap_detection() {
@@ -2042,7 +1091,6 @@ mod tests {
                     1 => 0.5,
                     _ => 1.0,
                 };
-                // Mix chr1 (Drongo/UCSC) and 1 (Loris canonical) to verify seamless cross-assay normalization!
                 let cname = if path.to_str().unwrap().contains("RNA") {
                     "1"
                 } else {
@@ -2076,5 +1124,135 @@ mod tests {
         assert!((rows[0].concordance - 1.0).abs() < 1e-6);
         assert_eq!(rows[1].relationship, "Distinct");
         assert_eq!(rows[2].relationship, "Distinct");
+    }
+
+    #[test]
+    fn test_sann_and_fpdb_chromatin_authentication_parity() {
+        use crate::ann::{write_sann, CellLineRecord, FpSnpRecord, SannBuffers, SannChromRecord};
+        use genomics_core::container::StringPoolBuilder;
+        use genomics_qc::fingerprint::{write_fpdb, FpSnpMeta, OwnedCellLine};
+
+        let dir = tempfile::tempdir().unwrap();
+        let n_snps = 40usize;
+        let mut snps_meta = Vec::with_capacity(n_snps);
+        let mut sann_snps = Vec::with_capacity(n_snps);
+        let mut counts = Vec::with_capacity(n_snps);
+
+        let mut gts_k562 = Vec::with_capacity(n_snps);
+        let mut gts_other = Vec::with_capacity(n_snps);
+        for i in 0..n_snps {
+            let pos = (i as u32 + 1) * 10_000;
+            snps_meta.push(FpSnpMeta {
+                chrom: "chr1".to_owned(),
+                pos,
+                ref_base: b'A',
+                alt_base: b'G',
+                maf: 0.45,
+                is_chrx: false,
+            });
+            sann_snps.push(FpSnpRecord::new(0, pos, 0.45, 0, 2, 0));
+            let g1 = match i % 3 {
+                0 => CellLineGenotype::HomRef,
+                1 => CellLineGenotype::Het,
+                _ => CellLineGenotype::HomAlt,
+            };
+            let g2 = match i % 3 {
+                0 => CellLineGenotype::HomAlt,
+                1 => CellLineGenotype::HomRef,
+                _ => CellLineGenotype::Het,
+            };
+            gts_k562.push(g1);
+            gts_other.push(g2);
+            counts.push(match g1 {
+                CellLineGenotype::HomRef => SiteCounts::from_ref_alt(12, 0),
+                CellLineGenotype::Het => SiteCounts::from_ref_alt(6, 6),
+                CellLineGenotype::HomAlt => SiteCounts::from_ref_alt(0, 12),
+                CellLineGenotype::Missing => SiteCounts::default(),
+            });
+        }
+
+        // 1. Standalone .fpdb v1 via MmapFpdb
+        let fpdb_path = dir.path().join("panel.fpdb");
+        let mut all_gts = Vec::new();
+        all_gts.extend_from_slice(&gts_k562);
+        all_gts.extend_from_slice(&gts_other);
+        let in_mem = InMemoryFingerprintPanel {
+            snps: snps_meta,
+            cell_lines: vec![
+                OwnedCellLine {
+                    model_id: "ACH-000551".to_owned(),
+                    name: "K562".to_owned(),
+                    patient_id: "PT-K562".to_owned(),
+                    lineage: "Myeloid".to_owned(),
+                    synonyms: String::new(),
+                    flags: 0,
+                },
+                OwnedCellLine {
+                    model_id: "ACH-000999".to_owned(),
+                    name: "OTHER".to_owned(),
+                    patient_id: "PT-OTHER".to_owned(),
+                    lineage: "Other".to_owned(),
+                    synonyms: String::new(),
+                    flags: 0,
+                },
+            ],
+            genotypes: all_gts,
+        };
+        write_fpdb(&fpdb_path, &in_mem).unwrap();
+        let fpdb = MmapFpdb::open(&fpdb_path).unwrap();
+
+        // 2. Spurfowl .sann v1 (header-only CRC32 + tail0=flags) via MmapAnn + AnnFingerprintPanel
+        let sann_path = dir.path().join("panel.sann");
+        let mut pool = StringPoolBuilder::new();
+        let c1 = pool.push("chr1");
+        let m1 = pool.push("ACH-000551");
+        let n1 = pool.push("K562");
+        let p1 = pool.push("PT-K562");
+        let l1 = pool.push("Myeloid");
+        let m2 = pool.push("ACH-000999");
+        let n2 = pool.push("OTHER");
+        let p2 = pool.push("PT-OTHER");
+        let l2 = pool.push("Other");
+        let empty = pool.push("");
+        let row_bytes = n_snps.div_ceil(4);
+        let mut gt_blob = vec![0xFFu8; 2 * row_bytes];
+        for (ci, row) in [&gts_k562, &gts_other].iter().enumerate() {
+            for (si, &g) in row.iter().enumerate() {
+                let b_idx = ci * row_bytes + (si >> 2);
+                let sh = (si & 3) * 2;
+                gt_blob[b_idx] &= !(0x03 << sh);
+                gt_blob[b_idx] |= (g as u8) << sh;
+            }
+        }
+        write_sann(
+            &sann_path,
+            &SannBuffers {
+                flags: 0,
+                string_pool: pool.into_bytes(),
+                chroms: vec![SannChromRecord { name: c1 }],
+                fp_snps: sann_snps,
+                cell_lines: vec![
+                    CellLineRecord::new_sann(m1, n1, p1, l1, empty, 0),
+                    CellLineRecord::new_sann(m2, n2, p2, l2, empty, 0),
+                ],
+                cell_line_genotypes: gt_blob,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ann = MmapAnn::open(&sann_path).unwrap();
+        assert_eq!(ann.kind(), crate::ann::AnnDbKind::SannV1);
+        let ann_panel = AnnFingerprintPanel(&ann);
+
+        let cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
+        let rep_fpdb = genomics_qc::fingerprint::authenticate_sample(&fpdb, &counts, &cfg, None);
+        let rep_sann =
+            genomics_qc::fingerprint::authenticate_sample(&ann_panel, &counts, &cfg, None);
+
+        assert_eq!(rep_fpdb.status, FingerprintStatus::ConfirmedMatch);
+        assert_eq!(rep_sann.status, FingerprintStatus::ConfirmedMatch);
+        assert_eq!(rep_fpdb.top_matches[0].name, "K562");
+        assert_eq!(rep_sann.top_matches[0].name, "K562");
+        assert!((rep_fpdb.top_matches[0].lod_score - rep_sann.top_matches[0].lod_score).abs() < 1e-9);
     }
 }

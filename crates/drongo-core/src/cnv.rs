@@ -22,7 +22,7 @@ use crate::{DrongoError, Result};
 use drongo_align::{AssayPreset, CircularDiscordantPair, UniqueFragment};
 use drongo_index::format::{CnvBinRecord, BIN_FLAG_BLACKLIST};
 use drongo_index::MmapDidx;
-use statrs::function::gamma::ln_gamma;
+use genomics_core::stats::ln_gamma;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;

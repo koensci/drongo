@@ -1,4 +1,4 @@
-//! Pure-Rust UCSC BigWig v4 (`.bw`) binary writer (`#![deny(unsafe_code)]`, zero external C libs).
+//! Pure-Rust UCSC BigWig v4 (`.bw`) binary writer (`#![forbid(unsafe_code)]`, zero external C libs).
 //!
 //! Implements the complete UCSC BigWig v4 specification (Kent et al., 2010):
 //! - 64-byte little-endian header (`magic = 0x888FFC26`, `version = 4`, exact `uncompressBufSize`)

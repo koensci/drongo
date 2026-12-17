@@ -33,8 +33,8 @@ const fn twobit_to_base(b: u8) -> u8 {
 }
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use statrs::function::erf::erfc;
-use statrs::function::gamma::ln_gamma;
+pub use genomics_core::stats::benjamini_hochberg;
+use genomics_core::stats::{erfc, ln_gamma};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -432,28 +432,6 @@ fn calibrate_p0_and_rho(calib_pairs: &[(u32, u32)]) -> (f64, f64) {
     }
     let rho_hat = (0.5 * (lo + hi)).clamp(1e-4, 0.25);
     (p0, rho_hat)
-}
-
-/// Benjamini-Hochberg FDR adjustment returning q-values in input order.
-pub fn benjamini_hochberg(pvalues: &[f64]) -> Vec<f64> {
-    let m = pvalues.len();
-    if m == 0 {
-        return Vec::new();
-    }
-    let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by(|&a, &b| pvalues[a].total_cmp(&pvalues[b]));
-    let mut q = vec![1.0_f64; m];
-    let mut running_min = 1.0_f64;
-    for rank_rev in (0..m).rev() {
-        let idx = order[rank_rev];
-        let rank = (rank_rev + 1) as f64;
-        let adj = (pvalues[idx] * (m as f64) / rank).min(1.0);
-        if adj < running_min {
-            running_min = adj;
-        }
-        q[idx] = running_min;
-    }
-    q
 }
 
 /// Run sample-calibrated Beta-Binomial ASCA / ASB testing over all tracked heterozygous SNPs

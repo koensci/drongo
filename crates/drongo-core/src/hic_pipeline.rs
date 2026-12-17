@@ -20,7 +20,8 @@ use crate::chromatin_qc::{
 use crate::cnv::{call_dna_cnv, call_dna_cnv_from_bins, write_cnv_reports, CnvConfig};
 use crate::fingerprint::{
     authenticate_sample_with_sex, infer_dna_sex_from_100k_bins, write_fingerprint_tsv,
-    write_fp_sites_tsv_gz, FingerprintConfig, SiteObsEvent, TrackedSiteCounts, TrackedSiteIndex,
+    write_fp_sites_tsv_gz, AssayProfile, FingerprintConfig, SiteObsEvent, TrackedSiteCounts,
+    TrackedSiteIndex,
 };
 use crate::hic_dedup::{
     merge_anchor_allele, HicContact, HicContactSorter, HicWobbleDeduper, PairsGzWriter,
@@ -29,7 +30,8 @@ use crate::hic_dedup::{
 use crate::hic_qc::{write_hic_qc_reports, HicQcAccum, HicQcReport};
 use crate::hic_sv::{write_trans_hubs_tsv, TransSvMatrix};
 use crate::microbial::{
-    summarize_microbial, write_microbial_tsv, MicrobialAccum, MicrobialScreenIndex, SpikeInSpecies,
+    build_microbial_screen, summarize_microbial, write_microbial_tsv, MicrobialAccum,
+    MicrobialScreenIndex, SpikeInSpecies,
 };
 use crate::pipeline::{ProfileConfig, ProfileOutputs};
 use crate::str_profiler::{call_str_genotypes, write_str_tsv, StrAccum, StrProfilerIndex};
@@ -477,7 +479,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     } else {
         None
     };
-    let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
+    let microbial_screen = build_microbial_screen(ann_opt.as_ref());
     let num_taxa = ann_opt.as_ref().map_or(0, |a| a.microbial_taxa().len());
     let str_idx = StrProfilerIndex::from_didx(didx);
 
@@ -628,7 +630,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     let adp = if cfg.enable_adapter_trim && w0_len > 0 {
         probe_adapter_profile_paired(&pool_a[..w0_len])
     } else {
-        drongo_align::AdapterProfile::default()
+        drongo_align::chromatin_default_profile()
     };
 
     let pool_b: Vec<PairedQualChunk> = (0..wave_chunks)
@@ -639,7 +641,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
         .collect();
     let (free_tx, free_rx) = mpsc::sync_channel::<Vec<PairedQualChunk>>(3);
     let (work_tx, work_rx) = mpsc::sync_channel::<
-        std::result::Result<(Vec<PairedQualChunk>, Vec<u64>), drongo_align::AlignError>,
+        std::result::Result<(Vec<PairedQualChunk>, Vec<u64>), genomics_core::CoreError>,
     >(3);
     let _ = free_tx.send(pool_b);
     let _ = free_tx.send(pool_c);
@@ -1001,7 +1003,6 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     let requested_kmer_spikein =
         SpikeInSpecies::parse(&cfg.spikein_species).unwrap_or(SpikeInSpecies::Auto);
     let microbial_report = summarize_microbial(
-        ann_opt.as_ref(),
         &microbial_screen,
         &microbial_acc,
         total_pairs,
@@ -1167,10 +1168,8 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     );
     let fingerprint_report = match (ann_opt.as_ref(), tracked_opt.as_ref()) {
         (Some(ann), Some(tr)) => {
-            let fp_cfg = FingerprintConfig {
-                min_dp: cfg.fp_min_dp,
-                ..FingerprintConfig::default()
-            };
+            let mut fp_cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
+            fp_cfg.min_dp = cfg.fp_min_dp;
             let rep = authenticate_sample_with_sex(ann, tr, &site_counts, sex_qc.clone(), &fp_cfg);
             let fp_path = PathBuf::from(format!("{}.fingerprint.tsv", cfg.out_prefix.display()));
             write_fingerprint_tsv(&fp_path, &cfg.sample_name, &rep)?;

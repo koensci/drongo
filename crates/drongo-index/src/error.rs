@@ -7,6 +7,9 @@ pub type Result<T> = std::result::Result<T, IndexError>;
 
 #[derive(Debug, Error)]
 pub enum IndexError {
+    #[error("core error: {0}")]
+    Core(#[from] genomics_core::CoreError),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

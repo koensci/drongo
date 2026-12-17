@@ -2,7 +2,7 @@
 //! with `BlockHasN` + `NRuns`, TSS/blacklist/CNV-bin/STR-locus/regulatory-hotspot metadata,
 //! and low-RAM partitioned streaming builder.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod build;
 pub mod error;

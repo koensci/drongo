@@ -5,60 +5,10 @@
 //! - Curated non-coding regulatory mutation hotspots (`TERT` promoter C228T/C250T, `PLEKHS1`, `SDHD`, `LMO1`, `TAL1`, etc.)
 //! - 18 core NIST STRBase GRCh38 forensic STR loci (`AMEL` + 17 ATCC/PowerPlex/CODIS autosomal STRs)
 
-/// Standard GRCh38 autosomal centromere midpoints (1-based, matching Loris `cnv.rs`).
-pub fn grch38_centromere(canon_loris_chrom: &str) -> u32 {
-    match canon_loris_chrom {
-        "1" => 123_400_000,
-        "2" => 93_900_000,
-        "3" => 90_900_000,
-        "4" => 50_000_000,
-        "5" => 48_800_000,
-        "6" => 59_800_000,
-        "7" => 60_100_000,
-        "8" => 45_200_000,
-        "9" => 43_000_000,
-        "10" => 39_800_000,
-        "11" => 53_400_000,
-        "12" => 35_500_000,
-        "13" => 17_700_000,
-        "14" => 17_200_000,
-        "15" => 19_000_000,
-        "16" => 36_800_000,
-        "17" => 25_100_000,
-        "18" => 18_500_000,
-        "19" => 26_200_000,
-        "20" => 28_100_000,
-        "21" => 12_000_000,
-        "22" => 15_000_000,
-        "X" => 60_600_000,
-        "Y" => 10_400_000,
-        _ => 0,
-    }
-}
-
-/// GRCh38 non-PAR `chrX` interval (0-based half-open `[start, end)`).
-pub const GRCH38_CHRX_NON_PAR: (u32, u32) = (2_781_480, 155_701_382);
-
-/// GRCh38 high-confidence X-degenerate MSY `chrY` intervals (0-based half-open `[start, end)`),
-/// strictly excluding PAR1 (`< 2.78 Mb`), the X-transposed region (`2.90–6.65 Mb`, >98.7% identical
-/// to `Xq21.3`), pericentromeric satellite (`10.0–12.6 Mb`), and Yq ampliconic palindromes (`> 16.0 Mb`).
-pub const GRCH38_CHRY_MSY_XDEG: &[(u32, u32)] = &[
-    (2_781_480, 2_900_000),  // SRY / RPS4Y1 / ZFY proximal Yp
-    (6_650_000, 10_000_000), // AMELY / TBL1Y / PRKY-free / USP9Y-flank Yp
-    (12_600_000, 16_000_000), // DDX3Y / UTY / TMSB4Y / KDM5D / EIF1AY proximal Yq
-];
-
-#[inline]
-pub fn is_grch38_chry_msy_xdeg(start: u32, end: u32) -> bool {
-    GRCH38_CHRY_MSY_XDEG
-        .iter()
-        .any(|&(s, e)| start >= s && end <= e)
-}
-
-#[inline]
-pub fn is_grch38_chrx_non_par(start: u32, end: u32) -> bool {
-    start >= GRCH38_CHRX_NON_PAR.0 && end <= GRCH38_CHRX_NON_PAR.1
-}
+pub use genomics_qc::sex::{
+    grch38_centromere, is_grch38_chrx_non_par, is_grch38_chry_msy_xdeg, GRCH38_CHRX_NON_PAR,
+    GRCH38_CHRY_MSY_XDEG,
+};
 
 /// Curated cancer driver genes annotated onto 25 kb / 100 kb CNV bins (`(canon_chrom, start, end, gene, is_tsg)`).
 pub const BUILTIN_CNV_DRIVERS: &[(&str, u32, u32, &str, bool)] = &[

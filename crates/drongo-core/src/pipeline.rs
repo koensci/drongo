@@ -13,14 +13,14 @@ use crate::chromatin_qc::{
 use crate::cnv::{call_dna_cnv, write_cnv_reports, CnvConfig, CnvReport};
 use crate::fingerprint::{
     authenticate_sample, infer_dna_sex, write_fingerprint_tsv, write_fp_sites_tsv_gz,
-    DnaSexQcReport, FingerprintConfig, SampleFingerprintReport, SiteObsEvent, TrackedSiteCounts,
-    TrackedSiteIndex,
+    AssayProfile, DnaSexQcReport, FingerprintConfig, SampleFingerprintReport, SiteObsEvent,
+    TrackedSiteCounts, TrackedSiteIndex,
 };
 use crate::hic_qc::HicQcReport;
 use crate::hic_sv::TransHubCall;
 use crate::microbial::{
-    summarize_microbial, write_microbial_tsv, MicrobialAccum, MicrobialQcReport,
-    MicrobialScreenIndex, SpikeInSpecies,
+    build_microbial_screen, summarize_microbial, write_microbial_tsv, MicrobialAccum,
+    MicrobialQcReport, MicrobialScreenIndex, SpikeInSpecies,
 };
 use crate::str_profiler::{
     call_str_genotypes, write_str_tsv, StrAccum, StrProfileReport, StrProfilerIndex,
@@ -580,14 +580,14 @@ fn process_single_subchunk(
         let r1_raw = chunk.seq(i);
         let q1_raw = chunk.qual(i);
         let (s1, q1) = if cfg.enable_adapter_trim {
-            let (len, trimmed_adp, trimmed_pg) = compute_single_trim(r1_raw, adp);
-            if trimmed_adp {
+            let tr = compute_single_trim(r1_raw, adp);
+            if tr.trimmed_adapter {
                 res.adapter_trimmed += 1;
             }
-            if trimmed_pg {
+            if tr.trimmed_polyg {
                 res.polyg_trimmed += 1;
             }
-            (&r1_raw[..len], &q1_raw[..len.min(q1_raw.len())])
+            (&r1_raw[..tr.len], &q1_raw[..tr.len.min(q1_raw.len())])
         } else {
             (r1_raw, q1_raw)
         };
@@ -722,7 +722,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
     } else {
         None
     };
-    let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
+    let microbial_screen = build_microbial_screen(ann_opt.as_ref());
     let num_taxa = ann_opt.as_ref().map_or(0, |a| a.microbial_taxa().len());
     let str_idx = StrProfilerIndex::from_didx(didx);
 
@@ -776,7 +776,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
         let adp = if cfg.enable_adapter_trim && w0_len > 0 {
             probe_adapter_profile_paired(&pool_a[..w0_len])
         } else {
-            drongo_align::AdapterProfile::default()
+            drongo_align::chromatin_default_profile()
         };
 
         // 3-Stage Triple-Buffered Wave Pipeline: Parallel R1/R2 Reader -> Rayon Align (512-pair sub-chunks) -> Dedicated Merge
@@ -788,7 +788,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
             .collect();
         let (free_tx, free_rx) = mpsc::sync_channel::<Vec<PairedQualChunk>>(3);
         let (work_tx, work_rx) = mpsc::sync_channel::<
-            std::result::Result<(Vec<PairedQualChunk>, usize), drongo_align::AlignError>,
+            std::result::Result<(Vec<PairedQualChunk>, usize), genomics_core::CoreError>,
         >(3);
         let _ = free_tx.send(pool_b);
         let _ = free_tx.send(pool_c);
@@ -830,7 +830,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
                 .collect()
         };
 
-        let mut io_err: Option<drongo_align::AlignError> = None;
+        let mut io_err: Option<genomics_core::CoreError> = None;
         std::thread::scope(|s| {
             let reader_handle = s.spawn(move || {
                 while let Ok(mut buf) = free_rx.recv() {
@@ -930,7 +930,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
         let adp = if cfg.enable_adapter_trim && w0_len > 0 {
             probe_adapter_profile_single(&pool_a[..w0_len])
         } else {
-            drongo_align::AdapterProfile::default()
+            drongo_align::chromatin_default_profile()
         };
 
         let pool_b: Vec<QualFastqChunk> = (0..wave_chunks)
@@ -938,7 +938,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
             .collect();
         let (free_tx, free_rx) = mpsc::sync_channel::<Vec<QualFastqChunk>>(2);
         let (work_tx, work_rx) = mpsc::sync_channel::<
-            std::result::Result<(Vec<QualFastqChunk>, usize), drongo_align::AlignError>,
+            std::result::Result<(Vec<QualFastqChunk>, usize), genomics_core::CoreError>,
         >(2);
         let _ = free_tx.send(pool_b);
 
@@ -979,7 +979,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
                 .collect()
         };
 
-        let mut io_err: Option<drongo_align::AlignError> = None;
+        let mut io_err: Option<genomics_core::CoreError> = None;
         std::thread::scope(|s| {
             let reader_handle = s.spawn(move || {
                 while let Ok(mut buf) = free_rx.recv() {
@@ -1140,7 +1140,6 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
     let requested_kmer_spikein =
         SpikeInSpecies::parse(&cfg.spikein_species).unwrap_or(SpikeInSpecies::Auto);
     let microbial_report = summarize_microbial(
-        ann_opt.as_ref(),
         &microbial_screen,
         &microbial_acc,
         total_pairs,
@@ -1343,16 +1342,14 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
     // Phase 2: Cell-line authentication, Loris-compatible `.fp_sites.tsv.gz`, DNA sex dosage, and 18-locus STR
     let (sex_qc, fingerprint_report) = match (ann_opt.as_ref(), tracked_opt.as_ref()) {
         (Some(ann), Some(tr)) => {
-            let fp_cfg = FingerprintConfig {
-                min_dp: cfg.fp_min_dp,
-                ..FingerprintConfig::default()
-            };
+            let mut fp_cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
+            fp_cfg.min_dp = cfg.fp_min_dp;
             let rep = authenticate_sample(didx, ann, tr, &site_counts, &nuclear_frags, &fp_cfg);
             let fp_path = PathBuf::from(format!("{}.fingerprint.tsv", cfg.out_prefix.display()));
             write_fingerprint_tsv(&fp_path, &cfg.sample_name, &rep)?;
             let sites_path = PathBuf::from(format!("{}.fp_sites.tsv.gz", cfg.out_prefix.display()));
             let _ = write_fp_sites_tsv_gz(&sites_path, didx, ann, tr, &site_counts, 1)?;
-            let sex = rep.sex_qc.clone();
+            let sex = rep.sex_qc.clone().unwrap_or_default();
             (sex, Some(rep))
         }
         _ => (infer_dna_sex(didx, &nuclear_frags, None, &[]), None),

@@ -4,7 +4,7 @@
 
 **Pure-Rust, zero-BAM, single-pass genomic profiler and sample authenticator for short-read chromatin sequencing (ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C, Micro-C, HiChIP, and low-pass DNA/Input/IgG).**
 
-`drongo` is the chromatin & 3D-genome counterpart to [**`loris`**](https://github.com/koensci/loris) (RNA-seq genomic profiling), [**`langur`**](https://github.com/koensci/langur) (RNA splicing/APA/expression), [**`spurfowl`**](https://github.com/koensci/spurfowl) (WES & targeted DNA panel profiling), and [**`lanceotron-rs`**](https://github.com/koensci/lanceotron-rs) (deep-learning peak calling). Built in safe pure Rust (`#![deny(unsafe_code)]`, with `#[allow(unsafe_code)]` scoped strictly to read-only `memmap2::Mmap::map` calls), zero external runtime binaries, and strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
+`drongo` is the chromatin & 3D-genome counterpart to [**`loris`**](https://github.com/koensci/loris) (RNA-seq genomic profiling), [**`langur`**](https://github.com/koensci/langur) (RNA splicing/APA/expression), [**`spurfowl`**](https://github.com/koensci/spurfowl) (WES & targeted DNA panel profiling), and [**`lanceotron-rs`**](https://github.com/koensci/lanceotron-rs) (deep-learning peak calling). Built in 100% safe pure Rust (`#![forbid(unsafe_code)]`, zero direct `memmap2`), zero external runtime binaries, and strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
 
 <br clear="right" />
 
@@ -14,7 +14,7 @@
 
 Traditional chromatin and 3D-genome pipelines chain 8–10 external tools (`chromap`/`bowtie2`/`bwa-mem` + `samtools` + `Picard` + `pairtools` + `deepTools bamCoverage` + `ataqv` + `Somalier` + `Kraken2` + `CNVkit` + `GATK` + `WASP`) and burn tens of gigabytes of temporary BAM I/O.
 
-**Drongo v0.2.0** beats `chromap` on wall-clock speed across **ATAC-seq, CUT&RUN, ChIP-seq, and in situ Hi-C** while using **11–25× less dirty RAM** and **retaining base-level alignment information in memory during Pass 1** — emitting analysis-ready BGZF `.fragments.bed.gz` or 4DN `.pairs.gz`, CPM or spike-in-normalized `.bedGraph.gz` / BigWig v4 `.bw` tracks, ENCODE/4DN chromatin & Hi-C QC, `P(s)` contact decay, translocation & ecDNA trans-hub calls, DepMap cell-line authentication, 18-locus forensic STRs, off-peak DNA CNVs/HomDels/ecDNA, accessible-region variants, and native whole-genome WASP ASCA/ASB in **one zero-BAM pass**.
+**Drongo v0.3.0** beats `chromap` on wall-clock speed across **ATAC-seq, CUT&RUN, ChIP-seq, and in situ Hi-C** while using **11–25× less dirty RAM** and **retaining base-level alignment information in memory during Pass 1** — emitting analysis-ready BGZF `.fragments.bed.gz` or 4DN `.pairs.gz`, CPM or spike-in-normalized `.bedGraph.gz` / BigWig v4 `.bw` tracks, ENCODE/4DN chromatin & Hi-C QC, `P(s)` contact decay, translocation & ecDNA trans-hub calls, DepMap cell-line authentication, 18-locus forensic STRs, off-peak DNA CNVs/HomDels/ecDNA, accessible-region variants, and native whole-genome WASP ASCA/ASB in **one zero-BAM pass**.
 
 ### Explicit Peak-Calling & Matrix Boundary
 Drongo intentionally does **not** compete with dedicated publication peak callers (`lanceotron-rs`, `MACS3`, `SEACR`, `GoPeaks`) or 3D loop/TAD callers (`cooler`, `Juicer`, `mustache`). Instead:
@@ -45,7 +45,8 @@ Every Drongo run below executes the **full `--db loris_grch38_v4_full.lann` zero
 * **Hi-C Translocations & Amplicons (`SRR1658695`):** #1 `Translocation_Candidate` = **`chr9:130–132 Mb (ABL1)` ↔ `chr22:22–24 Mb (BCR)` (`52.5×` fold, `28.5×` local fold)**, plus the 3-way K562 `t(9;13;22)` co-amplicon (`34.7×` / `24.3×`), `t(3;10)` (`30.6×`), `t(6;16)` (`36.4×`), `t(12;21)` (`39.8×`), **`ABL1` `ecDNA_TransHub`** (`Est_CN = 17.65×`, `monoallelic_BAF = 0.885`, `trans_Z = 17.90`), and the canonical 9p21 **`CDKN2A` `Focal_HomDel`** (`4.4 Mb`, `Est_CN = 0.01`, `Log2R = −8.49`).
 * **Spike-In & Engineering Vector QC:** Auto-detected the real ***Drosophila melanogaster* spike-in** in `SRR41301417` (`69,225` unique reads, `SpikeIn_Active`) and the real CRISPR/lentiviral cassettes in `SRR36947330` (`SpCas9_core`, `PuroR_pac`, `G418R_neo`, `EGFP`, `mCherry`, `WPRE`, `84–99%` breadth) with **0 false hits** on unmodified Rao 2014 Hi-C.
 * **2M PE ATAC Micro-Benchmark (`EV_N_2_2M`, `-t 16`):** **`2.39 s`** default (**837k PE pairs/sec**, **4.8× faster than `chromap`'s `11.47 s`**, `336 MB` dirty RAM, `−51.5%` retired instructions vs v0.1.0).
-* **Strict Bitwise Thread Determinism (`-t 1 == -t 8 == -t 16`):** 100% SHA-256 bit-identical across all linear (12/12) and Hi-C (11/11) outputs (differing only in `Elapsed_Secs` and output sample prefix).
+* **Strict Bitwise Thread Determinism (`-t 1 == -t 8 == -t 16`):** 100% SHA-256 bit-identical across all linear (13/13) and Hi-C (15/15) outputs (differing only in `Elapsed_Secs` and output sample prefix).
+* **What's New in v0.3.0:** Migrated shared DNA/QC/annotation infrastructure to `genomics-rs` `0.1.1` (`genomics-core`, `genomics-qc`, `genomics-anno`), enforcing `#![forbid(unsafe_code)]` with zero direct `memmap2` across all crates, dropping `statrs` completely via pure-Rust `poisson_sf`, migrating `MmapDidx` onto `ContainerReader` for Rayon-parallel CRC32 verification (`0.16 s` warm on 4.55 GB GRCh38 `.didx`), switching to single-pass VerifyBamID (`authenticate_sample_with_contam_sites`), and upgrading `.fp_sites.tsv.gz` to SAMv1 BGZF.
 
 ---
 

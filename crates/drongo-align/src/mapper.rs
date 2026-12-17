@@ -4,7 +4,7 @@
 
 use crate::gotoh::{
     compute_mapq, extend_banded_gotoh, extend_ungapped_ascii, min_valid_score, pack_query_2bit,
-    try_tier1_ungapped_2bit, AlignConfig, CigarOp, LinearHit,
+    try_tier1_ungapped_2bit, AlignConfig, CigarOp, GotohScratch, LinearHit,
 };
 use drongo_index::seq::{
     append_normalized, append_revcomp_normalized, base_to_2bit, for_each_minimizer, Minimizer,
@@ -78,11 +78,7 @@ pub struct AlignScratch {
     r2_fwd_2b: Vec<u64>,
     r2_rc_2b: Vec<u64>,
     ref_buf: Vec<u8>,
-    dp_h: Vec<i32>,
-    dp_prev_h: Vec<i32>,
-    dp_f: Vec<i32>,
-    dp_prev_f: Vec<i32>,
-    dp_tb: Vec<u8>,
+    gotoh: GotohScratch,
 }
 
 impl AlignScratch {
@@ -104,11 +100,7 @@ impl AlignScratch {
             r2_fwd_2b: Vec::with_capacity(8),
             r2_rc_2b: Vec::with_capacity(8),
             ref_buf: Vec::with_capacity(2500),
-            dp_h: Vec::with_capacity(128),
-            dp_prev_h: Vec::with_capacity(128),
-            dp_f: Vec::with_capacity(128),
-            dp_prev_f: Vec::with_capacity(128),
-            dp_tb: Vec::with_capacity(256 * 64),
+            gotoh: GotohScratch::new(),
         }
     }
 }
@@ -496,11 +488,7 @@ fn align_at_candidate(
     score_only_hint: bool,
     cfg: &AlignConfig,
     ref_buf: &mut Vec<u8>,
-    dp_h: &mut Vec<i32>,
-    dp_prev_h: &mut Vec<i32>,
-    dp_f: &mut Vec<i32>,
-    dp_prev_f: &mut Vec<i32>,
-    dp_tb: &mut Vec<u8>,
+    gotoh: &mut GotohScratch,
 ) -> Option<ReadAlignment> {
     let clen = didx.chroms()[chrom_id as usize].length;
     if clen == 0 || q_ascii.is_empty() {
@@ -612,11 +600,7 @@ fn align_at_candidate(
                     true,
                     fast_min,
                     cfg,
-                    dp_h,
-                    dp_prev_h,
-                    dp_f,
-                    dp_prev_f,
-                    dp_tb,
+                    gotoh,
                 ) {
                     if wide_sc.score >= best.score {
                         if !wide_sc.cigar.is_empty() {
@@ -629,11 +613,7 @@ fn align_at_candidate(
                             false,
                             fast_min,
                             cfg,
-                            dp_h,
-                            dp_prev_h,
-                            dp_f,
-                            dp_prev_f,
-                            dp_tb,
+                            gotoh,
                         ) {
                             if wide.score >= best.score {
                                 best = wide;
@@ -651,11 +631,7 @@ fn align_at_candidate(
                     score_only_hint,
                     fast_min,
                     cfg,
-                    dp_h,
-                    dp_prev_h,
-                    dp_f,
-                    dp_prev_f,
-                    dp_tb,
+                    gotoh,
                 );
                 let mut best = match fast {
                     Some(g) if g.score >= u.score => g,
@@ -671,11 +647,7 @@ fn align_at_candidate(
                         true,
                         wide_min,
                         cfg,
-                        dp_h,
-                        dp_prev_h,
-                        dp_f,
-                        dp_prev_f,
-                        dp_tb,
+                        gotoh,
                     ) {
                         if wide_sc.score > best.score {
                             if !wide_sc.cigar.is_empty() {
@@ -688,11 +660,7 @@ fn align_at_candidate(
                                 false,
                                 wide_min,
                                 cfg,
-                                dp_h,
-                                dp_prev_h,
-                                dp_f,
-                                dp_prev_f,
-                                dp_tb,
+                                gotoh,
                             ) {
                                 if wide.score > best.score {
                                     best = wide;
@@ -707,21 +675,22 @@ fn align_at_candidate(
     } else if diag_span > 6 {
         // Large diagonal shift with no ungapped anchor: SCORE_ONLY wide pre-screen then TB if passing
         if score_only_hint {
-            extend_banded_gotoh(
-                q_ascii, ref_buf, diag_in_win, true, true, min_sc, cfg, dp_h, dp_prev_h, dp_f,
-                dp_prev_f, dp_tb,
-            )?
+            extend_banded_gotoh(q_ascii, ref_buf, diag_in_win, true, true, min_sc, cfg, gotoh)?
         } else {
-            let wide_sc = extend_banded_gotoh(
-                q_ascii, ref_buf, diag_in_win, true, true, min_sc, cfg, dp_h, dp_prev_h, dp_f,
-                dp_prev_f, dp_tb,
-            )?;
+            let wide_sc =
+                extend_banded_gotoh(q_ascii, ref_buf, diag_in_win, true, true, min_sc, cfg, gotoh)?;
             if !wide_sc.cigar.is_empty() {
                 wide_sc
             } else {
                 extend_banded_gotoh(
-                    q_ascii, ref_buf, diag_in_win, true, false, min_sc, cfg, dp_h, dp_prev_h, dp_f,
-                    dp_prev_f, dp_tb,
+                    q_ascii,
+                    ref_buf,
+                    diag_in_win,
+                    true,
+                    false,
+                    min_sc,
+                    cfg,
+                    gotoh,
                 )?
             }
         }
@@ -735,11 +704,7 @@ fn align_at_candidate(
             score_only_hint,
             min_sc,
             cfg,
-            dp_h,
-            dp_prev_h,
-            dp_f,
-            dp_prev_f,
-            dp_tb,
+            gotoh,
         )?;
         if !score_only_hint && needs_wide_retry(&best) {
             let wide_min = min_sc.max(best.score + 1);
@@ -751,11 +716,7 @@ fn align_at_candidate(
                 true,
                 wide_min,
                 cfg,
-                dp_h,
-                dp_prev_h,
-                dp_f,
-                dp_prev_f,
-                dp_tb,
+                gotoh,
             ) {
                 if wide_sc.score > best.score {
                     if !wide_sc.cigar.is_empty() {
@@ -768,11 +729,7 @@ fn align_at_candidate(
                         false,
                         wide_min,
                         cfg,
-                        dp_h,
-                        dp_prev_h,
-                        dp_f,
-                        dp_prev_f,
-                        dp_tb,
+                        gotoh,
                     ) {
                         if wide.score > best.score {
                             best = wide;
@@ -813,11 +770,7 @@ fn rescue_mate_local(
     mate_is_rc: bool,
     cfg: &AlignConfig,
     ref_buf: &mut Vec<u8>,
-    dp_h: &mut Vec<i32>,
-    dp_prev_h: &mut Vec<i32>,
-    dp_f: &mut Vec<i32>,
-    dp_prev_f: &mut Vec<i32>,
-    dp_tb: &mut Vec<u8>,
+    gotoh: &mut GotohScratch,
 ) -> Option<ReadAlignment> {
     const K_LOCAL: usize = 11;
     if mate_q.len() < K_LOCAL + 4 {
@@ -924,8 +877,7 @@ fn rescue_mate_local(
             if !need_wide_first {
                 let fast_min = ug.as_ref().map_or(cur_min, |u| cur_min.max(u.score));
                 let fast = extend_banded_gotoh(
-                    mate_q, ref_buf, d, false, false, fast_min, cfg, dp_h, dp_prev_h, dp_f,
-                    dp_prev_f, dp_tb,
+                    mate_q, ref_buf, d, false, false, fast_min, cfg, gotoh,
                 );
                 cand = match (fast, ug) {
                     (Some(g), Some(u)) => Some(if g.score >= u.score { g } else { u }),
@@ -954,16 +906,14 @@ fn rescue_mate_local(
                 });
             if try_wide {
                 let wmin = cand.as_ref().map_or(cur_min, |h| cur_min.max(h.score + 1));
-                if let Some(wsc) = extend_banded_gotoh(
-                    mate_q, ref_buf, d, true, true, wmin, cfg, dp_h, dp_prev_h, dp_f, dp_prev_f,
-                    dp_tb,
-                ) {
+                if let Some(wsc) =
+                    extend_banded_gotoh(mate_q, ref_buf, d, true, true, wmin, cfg, gotoh)
+                {
                     if !wsc.cigar.is_empty() {
                         cand = Some(wsc);
-                    } else if let Some(wfull) = extend_banded_gotoh(
-                        mate_q, ref_buf, d, true, false, wmin, cfg, dp_h, dp_prev_h, dp_f,
-                        dp_prev_f, dp_tb,
-                    ) {
+                    } else if let Some(wfull) =
+                        extend_banded_gotoh(mate_q, ref_buf, d, true, false, wmin, cfg, gotoh)
+                    {
                         if cand.as_ref().is_none_or(|h| wfull.score > h.score) {
                             cand = Some(wfull);
                         }
@@ -1095,11 +1045,7 @@ pub fn align_single_read(
             is_runner_up,
             cfg,
             &mut sc.ref_buf,
-            &mut sc.dp_h,
-            &mut sc.dp_prev_h,
-            &mut sc.dp_f,
-            &mut sc.dp_prev_f,
-            &mut sc.dp_tb,
+            &mut sc.gotoh,
         ) {
             if is_runner_up && best.as_ref().is_some_and(|b| aln.score > b.score) {
                 let Some(full) = align_at_candidate(
@@ -1115,11 +1061,7 @@ pub fn align_single_read(
                     false,
                     cfg,
                     &mut sc.ref_buf,
-                    &mut sc.dp_h,
-                    &mut sc.dp_prev_h,
-                    &mut sc.dp_f,
-                    &mut sc.dp_prev_f,
-                    &mut sc.dp_tb,
+                    &mut sc.gotoh,
                 ) else {
                     continue;
                 };
@@ -2129,11 +2071,7 @@ pub fn align_paired_reads(
             is_runner_up_probe,
             cfg,
             &mut sc.ref_buf,
-            &mut sc.dp_h,
-            &mut sc.dp_prev_h,
-            &mut sc.dp_f,
-            &mut sc.dp_prev_f,
-            &mut sc.dp_tb,
+            &mut sc.gotoh,
         ) else {
             continue;
         };
@@ -2159,11 +2097,7 @@ pub fn align_paired_reads(
             is_runner_up_probe,
             cfg,
             &mut sc.ref_buf,
-            &mut sc.dp_h,
-            &mut sc.dp_prev_h,
-            &mut sc.dp_f,
-            &mut sc.dp_prev_f,
-            &mut sc.dp_tb,
+            &mut sc.gotoh,
         ) else {
             continue;
         };
@@ -2186,11 +2120,7 @@ pub fn align_paired_reads(
                 false,
                 cfg,
                 &mut sc.ref_buf,
-                &mut sc.dp_h,
-                &mut sc.dp_prev_h,
-                &mut sc.dp_f,
-                &mut sc.dp_prev_f,
-                &mut sc.dp_tb,
+                &mut sc.gotoh,
             ) else {
                 continue;
             };
@@ -2207,11 +2137,7 @@ pub fn align_paired_reads(
                 false,
                 cfg,
                 &mut sc.ref_buf,
-                &mut sc.dp_h,
-                &mut sc.dp_prev_h,
-                &mut sc.dp_f,
-                &mut sc.dp_prev_f,
-                &mut sc.dp_tb,
+                &mut sc.gotoh,
             ) else {
                 continue;
             };
@@ -2344,11 +2270,7 @@ pub fn align_paired_reads(
         min_sc1,
         cfg,
         &mut sc.ref_buf,
-        &mut sc.dp_h,
-        &mut sc.dp_prev_h,
-        &mut sc.dp_f,
-        &mut sc.dp_prev_f,
-        &mut sc.dp_tb,
+        &mut sc.gotoh,
     );
     let s2 = align_best_from_clusters(
         didx,
@@ -2362,11 +2284,7 @@ pub fn align_paired_reads(
         min_sc2,
         cfg,
         &mut sc.ref_buf,
-        &mut sc.dp_h,
-        &mut sc.dp_prev_h,
-        &mut sc.dp_f,
-        &mut sc.dp_prev_f,
-        &mut sc.dp_tb,
+        &mut sc.gotoh,
     );
 
     if cfg.enable_mate_rescue {
@@ -2381,11 +2299,7 @@ pub fn align_paired_reads(
                 mate_rc,
                 cfg,
                 &mut sc.ref_buf,
-                &mut sc.dp_h,
-                &mut sc.dp_prev_h,
-                &mut sc.dp_f,
-                &mut sc.dp_prev_f,
-                &mut sc.dp_tb,
+                &mut sc.gotoh,
             ) {
                 let mut a1_c = a1.clone();
                 let psc = a1_c.score + a2.score;
@@ -2416,11 +2330,7 @@ pub fn align_paired_reads(
                 mate_rc,
                 cfg,
                 &mut sc.ref_buf,
-                &mut sc.dp_h,
-                &mut sc.dp_prev_h,
-                &mut sc.dp_f,
-                &mut sc.dp_prev_f,
-                &mut sc.dp_tb,
+                &mut sc.gotoh,
             ) {
                 let mut a2_c = a2.clone();
                 let psc = a1.score + a2_c.score;
@@ -2454,11 +2364,7 @@ pub fn align_paired_reads(
                     mate_rc,
                     cfg,
                     &mut sc.ref_buf,
-                    &mut sc.dp_h,
-                    &mut sc.dp_prev_h,
-                    &mut sc.dp_f,
-                    &mut sc.dp_prev_f,
-                    &mut sc.dp_tb,
+                    &mut sc.gotoh,
                 ) {
                     if r2_new.score >= a2.score - 12 {
                         let mut a1_c = a1.clone();
@@ -2491,11 +2397,7 @@ pub fn align_paired_reads(
                     mate_rc,
                     cfg,
                     &mut sc.ref_buf,
-                    &mut sc.dp_h,
-                    &mut sc.dp_prev_h,
-                    &mut sc.dp_f,
-                    &mut sc.dp_prev_f,
-                    &mut sc.dp_tb,
+                    &mut sc.gotoh,
                 ) {
                     if r1_new.score >= a1.score - 12 {
                         let mut a2_c = a2.clone();
@@ -2568,11 +2470,7 @@ fn align_best_from_clusters(
     min_sc: i32,
     cfg: &AlignConfig,
     ref_buf: &mut Vec<u8>,
-    dp_h: &mut Vec<i32>,
-    dp_prev_h: &mut Vec<i32>,
-    dp_f: &mut Vec<i32>,
-    dp_prev_f: &mut Vec<i32>,
-    dp_tb: &mut Vec<u8>,
+    gotoh: &mut GotohScratch,
 ) -> Option<ReadAlignment> {
     if cands.is_empty() {
         return None;
@@ -2620,11 +2518,7 @@ fn align_best_from_clusters(
             is_runner_up,
             cfg,
             ref_buf,
-            dp_h,
-            dp_prev_h,
-            dp_f,
-            dp_prev_f,
-            dp_tb,
+            gotoh,
         ) {
             if is_runner_up && best.as_ref().is_some_and(|cur| aln.score > cur.score) {
                 let Some(full) = align_at_candidate(
@@ -2640,11 +2534,7 @@ fn align_best_from_clusters(
                     false,
                     cfg,
                     ref_buf,
-                    dp_h,
-                    dp_prev_h,
-                    dp_f,
-                    dp_prev_f,
-                    dp_tb,
+                    gotoh,
                 ) else {
                     continue;
                 };

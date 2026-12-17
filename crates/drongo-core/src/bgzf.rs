@@ -1,190 +1,18 @@
-//! Pure-Rust BGZF (Blocked GNU Zip Format, SAMv1 spec) streaming writer built on `flate2`
-//! (`zlib-ng`), producing `.fragments.bed.gz` files that are simultaneously standard `gzip`
-//! readable AND directly `tabix -p bed`-indexable.
+//! Pure-Rust BGZF (Blocked GNU Zip Format, SAMv1 spec) streaming writer re-exported
+//! from [`genomics_core::io::bgzf`], producing `.fragments.bed.gz`, `.pairs.gz`, and
+//! `.variants.vcf.gz` files that are simultaneously standard `gzip` readable AND directly
+//! `tabix`-indexable.
 
-use crate::Result;
-use flate2::{Compress, Compression, FlushCompress};
-use rayon::prelude::*;
-use std::io::Write;
-
-/// Maximum uncompressed bytes per BGZF block (`<= 65,280` per SAMv1 spec to guarantee `BSIZE < 65,536`).
-pub const BGZF_MAX_BLOCK_SIZE: usize = 65_280;
-
-/// Empty BGZF EOF marker block (28 bytes per SAMv1 spec).
-const BGZF_EOF_BLOCK: [u8; 28] = [
-    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02,
-    0x00, 0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
-
-/// Compress a single `<= BGZF_MAX_BLOCK_SIZE` slice into a complete SAMv1-compliant BGZF block.
-pub fn compress_bgzf_block(raw: &[u8], level: Compression) -> std::io::Result<Vec<u8>> {
-    debug_assert!(raw.len() <= BGZF_MAX_BLOCK_SIZE);
-    let isize_val = raw.len() as u32;
-    let crc = crc32fast::hash(raw);
-    let mut comp = Compress::new(level, false);
-    let mut out = vec![0u8; 18 + raw.len() + 1024];
-    let status = comp
-        .compress(raw, &mut out[18..], FlushCompress::Finish)
-        .map_err(|e| std::io::Error::other(format!("BGZF deflate error: {e}")))?;
-    if status != flate2::Status::StreamEnd {
-        return Err(std::io::Error::other("BGZF deflate did not finish cleanly"));
-    }
-    let cdata_len = comp.total_out() as usize;
-    let bsize = u16::try_from(26 + cdata_len - 1)
-        .map_err(|_| std::io::Error::other("BGZF block exceeds 64 KiB BSIZE limit"))?;
-    out[0] = 31;
-    out[1] = 139;
-    out[2] = 8;
-    out[3] = 4;
-    out[9] = 255;
-    out[10..12].copy_from_slice(&6u16.to_le_bytes());
-    out[12] = b'B';
-    out[13] = b'C';
-    out[14..16].copy_from_slice(&2u16.to_le_bytes());
-    out[16..18].copy_from_slice(&bsize.to_le_bytes());
-    out.truncate(18 + cdata_len);
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&isize_val.to_le_bytes());
-    Ok(out)
-}
-
-pub struct BgzfWriter<W: Write> {
-    inner: W,
-    buf: Vec<u8>,
-    comp_buf: Vec<u8>,
-    comp: Compress,
-    level: Compression,
-    finished: bool,
-}
-
-impl<W: Write> BgzfWriter<W> {
-    pub fn new(inner: W, level: Compression) -> Self {
-        Self {
-            inner,
-            buf: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE),
-            comp_buf: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE + 1024),
-            comp: Compress::new(level, false),
-            level,
-            finished: false,
-        }
-    }
-
-    fn flush_block(&mut self) -> std::io::Result<()> {
-        if self.buf.is_empty() {
-            return Ok(());
-        }
-        let isize_val = self.buf.len() as u32;
-        let crc = crc32fast::hash(&self.buf);
-
-        self.comp_buf.clear();
-        self.comp_buf.resize(self.buf.len() + 1024, 0);
-        self.comp.reset();
-        let status = self
-            .comp
-            .compress(&self.buf, &mut self.comp_buf, FlushCompress::Finish)
-            .map_err(|e| std::io::Error::other(format!("BGZF deflate error: {e}")))?;
-        if status != flate2::Status::StreamEnd {
-            return Err(std::io::Error::other("BGZF deflate did not finish cleanly"));
-        }
-        let cdata_len = self.comp.total_out() as usize;
-        // Total block size = 18 (header with BC subfield) + cdata_len + 8 (footer) = 26 + cdata_len
-        let bsize = u16::try_from(26 + cdata_len - 1)
-            .map_err(|_| std::io::Error::other("BGZF block exceeds 64 KiB BSIZE limit"))?;
-
-        let mut hdr = [0u8; 18];
-        hdr[0] = 31; // ID1
-        hdr[1] = 139; // ID2
-        hdr[2] = 8; // CM = deflate
-        hdr[3] = 4; // FLG = FEXTRA
-        hdr[9] = 255; // OS = unknown
-        hdr[10..12].copy_from_slice(&6u16.to_le_bytes()); // XLEN = 6
-        hdr[12] = b'B'; // SI1
-        hdr[13] = b'C'; // SI2
-        hdr[14..16].copy_from_slice(&2u16.to_le_bytes()); // SLEN = 2
-        hdr[16..18].copy_from_slice(&bsize.to_le_bytes());
-
-        self.inner.write_all(&hdr)?;
-        self.inner.write_all(&self.comp_buf[..cdata_len])?;
-        self.inner.write_all(&crc.to_le_bytes())?;
-        self.inner.write_all(&isize_val.to_le_bytes())?;
-        self.buf.clear();
-        Ok(())
-    }
-
-    /// Compress an arbitrary byte slice in parallel 64 KiB BGZF blocks (bit-exact across `-t`).
-    pub fn write_all_parallel(&mut self, data: &[u8]) -> std::io::Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        // Flush any buffered remainder only if it doesn't cleanly fill; simpler: flush first if data >= 2 blocks
-        if data.len() < BGZF_MAX_BLOCK_SIZE * 2 {
-            return self.write_all(data);
-        }
-        let mut offset = 0usize;
-        if !self.buf.is_empty() {
-            let need = BGZF_MAX_BLOCK_SIZE - self.buf.len();
-            let take = need.min(data.len());
-            self.buf.extend_from_slice(&data[..take]);
-            offset += take;
-            if self.buf.len() == BGZF_MAX_BLOCK_SIZE {
-                self.flush_block()?;
-            }
-        }
-        let rem = &data[offset..];
-        let full_bytes = (rem.len() / BGZF_MAX_BLOCK_SIZE) * BGZF_MAX_BLOCK_SIZE;
-        if full_bytes > 0 {
-            let level = self.level;
-            let blocks: std::io::Result<Vec<Vec<u8>>> = rem[..full_bytes]
-                .par_chunks(BGZF_MAX_BLOCK_SIZE)
-                .map(|ch| compress_bgzf_block(ch, level))
-                .collect();
-            for blk in blocks? {
-                self.inner.write_all(&blk)?;
-            }
-        }
-        if full_bytes < rem.len() {
-            self.buf.extend_from_slice(&rem[full_bytes..]);
-        }
-        Ok(())
-    }
-
-    pub fn finish(mut self) -> Result<W> {
-        if !self.finished {
-            self.flush_block()?;
-            self.inner.write_all(&BGZF_EOF_BLOCK)?;
-            self.inner.flush()?;
-            self.finished = true;
-        }
-        Ok(self.inner)
-    }
-}
-
-impl<W: Write> Write for BgzfWriter<W> {
-    fn write(&mut self, mut src: &[u8]) -> std::io::Result<usize> {
-        let total = src.len();
-        while !src.is_empty() {
-            let space = BGZF_MAX_BLOCK_SIZE - self.buf.len();
-            let take = src.len().min(space);
-            self.buf.extend_from_slice(&src[..take]);
-            src = &src[take..];
-            if self.buf.len() == BGZF_MAX_BLOCK_SIZE {
-                self.flush_block()?;
-            }
-        }
-        Ok(total)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.flush_block()?;
-        self.inner.flush()
-    }
-}
+pub use genomics_core::io::bgzf::{
+    compress_bgzf_block, BgzfWriter, BGZF_EOF_BLOCK, BGZF_MAX_BLOCK_SIZE,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use flate2::read::MultiGzDecoder;
-    use std::io::Read;
+    use flate2::Compression;
+    use std::io::{Read, Write};
 
     #[test]
     fn test_bgzf_roundtrip_and_eof_marker() {
@@ -198,7 +26,6 @@ mod tests {
             w.write_all(&payload).unwrap();
             w.finish().unwrap();
         }
-        // Check BGZF magic + BC subfield at start and 28-byte EOF marker at end
         assert_eq!(&out[0..4], &[0x1f, 0x8b, 0x08, 0x04]);
         assert_eq!(&out[12..14], b"BC");
         assert_eq!(&out[out.len() - 28..], &BGZF_EOF_BLOCK);

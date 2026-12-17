@@ -16,7 +16,7 @@
 
 use crate::gotoh::{
     compute_mapq, extend_banded_gotoh, extend_ungapped_ascii, pack_query_2bit,
-    try_tier1_ungapped_2bit, AlignConfig, CigarOp, LinearHit,
+    try_tier1_ungapped_2bit, AlignConfig, CigarOp, GotohScratch, LinearHit,
 };
 use crate::mapper::{align_single_read, AlignScratch, ReadAlignment, SingleAlignOutcome};
 use drongo_index::seq::{
@@ -300,11 +300,7 @@ pub struct HicAlignScratch {
     fwd_2b: Vec<u64>,
     rc_2b: Vec<u64>,
     ref_buf: Vec<u8>,
-    dp_h: Vec<i32>,
-    dp_prev_h: Vec<i32>,
-    dp_f: Vec<i32>,
-    dp_prev_f: Vec<i32>,
-    dp_tb: Vec<u8>,
+    gotoh: GotohScratch,
     tail_scratch: AlignScratch,
 }
 
@@ -326,11 +322,7 @@ impl HicAlignScratch {
             fwd_2b: Vec::with_capacity(8),
             rc_2b: Vec::with_capacity(8),
             ref_buf: Vec::with_capacity(512),
-            dp_h: Vec::with_capacity(128),
-            dp_prev_h: Vec::with_capacity(128),
-            dp_f: Vec::with_capacity(128),
-            dp_prev_f: Vec::with_capacity(128),
-            dp_tb: Vec::with_capacity(256 * 64),
+            gotoh: GotohScratch::new(),
             tail_scratch: AlignScratch::new(),
         }
     }
@@ -1016,11 +1008,7 @@ fn extend_hic_cluster(
                 false,
                 fast_min,
                 cfg,
-                &mut sc.dp_h,
-                &mut sc.dp_prev_h,
-                &mut sc.dp_f,
-                &mut sc.dp_prev_f,
-                &mut sc.dp_tb,
+                &mut sc.gotoh,
             );
             let mut best = match fast {
                 Some(g) if g.score >= u.score => g,
@@ -1038,11 +1026,7 @@ fn extend_hic_cluster(
                     true,
                     wide_min,
                     cfg,
-                    &mut sc.dp_h,
-                    &mut sc.dp_prev_h,
-                    &mut sc.dp_f,
-                    &mut sc.dp_prev_f,
-                    &mut sc.dp_tb,
+                    &mut sc.gotoh,
                 ) {
                     if wide_sc.score > best.score {
                         if !wide_sc.cigar.is_empty() {
@@ -1055,11 +1039,7 @@ fn extend_hic_cluster(
                             false,
                             wide_min,
                             cfg,
-                            &mut sc.dp_h,
-                            &mut sc.dp_prev_h,
-                            &mut sc.dp_f,
-                            &mut sc.dp_prev_f,
-                            &mut sc.dp_tb,
+                            &mut sc.gotoh,
                         ) {
                             if wide.score > best.score {
                                 best = wide;
@@ -1080,11 +1060,7 @@ fn extend_hic_cluster(
             false,
             HIC_MIN_SEG_SCORE,
             cfg,
-            &mut sc.dp_h,
-            &mut sc.dp_prev_h,
-            &mut sc.dp_f,
-            &mut sc.dp_prev_f,
-            &mut sc.dp_tb,
+            &mut sc.gotoh,
         )?
     } else {
         return None;

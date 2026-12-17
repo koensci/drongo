@@ -2,7 +2,7 @@
 //! (Wave-0 adapter/poly-G/dovetail trimming, minimizer seeding + PE clustering,
 //! 2-bit XOR + `i16` Kogge-Stone banded Gotoh, MAPQ, 256-way sharded unclipped-5' dedup).
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod adapter;
 pub mod dedup;
@@ -12,14 +12,15 @@ pub mod io;
 pub mod mapper;
 
 pub use adapter::{
-    compute_paired_trim, compute_single_trim, probe_adapter_profile_paired,
-    probe_adapter_profile_single, AdapterProfile, PairTrimResult,
+    chromatin_default_profile, compute_paired_trim, compute_single_trim,
+    probe_adapter_profile_paired, probe_adapter_profile_single, AdapterConfig, AdapterProfile,
+    PairTrimResult, SingleTrimResult,
 };
 pub use dedup::{
     extract_umi_hash, paired_fragment_key, single_fragment_key, sum_base_qual, DedupDecision,
     FragmentDeduper, LibraryComplexity, Tn5ShiftMode, UmiMode, UniqueFragment,
 };
-pub use gotoh::{compute_mapq, AlignConfig, CigarOp};
+pub use gotoh::{compute_mapq, AlignConfig, CigarOp, GotohScratch};
 pub use hic::{
     align_hic_mate, align_hic_pair, is_linear_fr_bridge, resolve_hic_walk, HicAlignScratch,
     HicPairOutcome, HicSegment, PairType, ResolvedHicContact, WalksPolicy,
@@ -38,6 +39,9 @@ pub type Result<T> = std::result::Result<T, AlignError>;
 
 #[derive(Debug, Error)]
 pub enum AlignError {
+    #[error("core error: {0}")]
+    Core(#[from] genomics_core::CoreError),
+
     #[error("index error: {0}")]
     Index(#[from] drongo_index::IndexError),
 

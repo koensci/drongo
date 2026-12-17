@@ -9,13 +9,13 @@
 use crate::error::{IndexError, Result};
 use crate::seq::{get_2bit_word_val, load_2bit_chunk32, unpack_2bit_words_into};
 use bytemuck::{Pod, Zeroable};
-use memmap2::Mmap;
-use std::fs::File;
+use genomics_core::container::ContainerReader;
+pub use genomics_core::container::{align_up, SectionEntry, StrRef, SECTION_ALIGN};
+use genomics_core::CoreError;
 use std::path::Path;
 
 pub const DIDX_MAGIC: [u8; 8] = *b"DRONGO01";
 pub const DIDX_VERSION: u32 = 1;
-pub const SECTION_ALIGN: u64 = 64;
 /// Per-contig coordinate & 2-bit sequence padding (bp, multiple of 256) preventing cross-contig bleed.
 pub const DEFAULT_CONTIG_PAD_BP: u32 = 4096;
 /// Resolution of the `BlockHasN` bitmap (bp per bit -> 96 KB for GRCh38).
@@ -115,13 +115,6 @@ pub const DIDX_SECTION_ORDER: [DidxSectionTag; DidxSectionTag::COUNT] = [
 ];
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Pod, Zeroable)]
-pub struct StrRef {
-    pub offset: u32,
-    pub len: u32,
-}
-
-#[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct DidxHeader {
     pub magic: [u8; 8],
@@ -148,16 +141,6 @@ pub struct DidxHeader {
     pub num_min_postings: u64,
     pub header_crc32: u32,
     pub _reserved: [u32; 7],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct SectionEntry {
-    pub tag: u32,
-    pub crc32: u32,
-    pub byte_offset: u64,
-    pub byte_len: u64,
-    pub elem_count: u64,
 }
 
 #[repr(C)]
@@ -347,16 +330,6 @@ pub const fn unpack_multi_slot(slot: u64) -> (usize, usize, bool) {
     (offset, count, truncated)
 }
 
-#[inline]
-pub const fn align_up(v: u64, align: u64) -> u64 {
-    let rem = v % align;
-    if rem == 0 {
-        v
-    } else {
-        v + (align - rem)
-    }
-}
-
 /// Key-lo storage width inside interleaved `MinBuckets`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum KeyLoWidth {
@@ -445,8 +418,7 @@ impl<'a> MinimizerHits<'a> {
 
 /// Zero-copy memory-mapped `.didx v1` whole-genome index reader.
 pub struct MmapDidx {
-    mmap: Mmap,
-    header: DidxHeader,
+    container: ContainerReader<DidxHeader>,
     sections: [SectionEntry; DidxSectionTag::COUNT + 1],
     key_lo_width: KeyLoWidth,
     key_lo_bits: u32,
@@ -458,87 +430,50 @@ pub struct MmapDidx {
 impl MmapDidx {
     /// Open and verify header + section table CRC32 of a `.didx v1` file.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).map_err(|e| IndexError::io_path(path, e))?;
-        #[allow(unsafe_code)]
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| IndexError::io_path(path, e))?;
+        let container = ContainerReader::<DidxHeader>::open_with_sections(
+            path,
+            |header| {
+                if header.magic != DIDX_MAGIC {
+                    return Err(CoreError::InvalidContainer(format!(
+                        "invalid magic {:?} (expected {:?})",
+                        header.magic, DIDX_MAGIC
+                    )));
+                }
+                if header.format_version != DIDX_VERSION {
+                    return Err(CoreError::InvalidContainer(format!(
+                        "unsupported .didx version {} (expected {})",
+                        header.format_version, DIDX_VERSION
+                    )));
+                }
+                let sec_count = header.section_count as usize;
+                if sec_count != DidxSectionTag::COUNT {
+                    return Err(CoreError::InvalidContainer(format!(
+                        "unexpected section count {sec_count} (expected {})",
+                        DidxSectionTag::COUNT
+                    )));
+                }
+                Ok((sec_count, false))
+            },
+            |header, table| {
+                let mut hdr_zero = *header;
+                hdr_zero.header_crc32 = 0;
+                let mut hasher = crc32fast::Hasher::new();
+                hasher.update(bytemuck::bytes_of(&hdr_zero));
+                hasher.update(bytemuck::cast_slice(table));
+                let computed = hasher.finalize();
+                if computed != header.header_crc32 {
+                    return Err(CoreError::InvalidContainer(format!(
+                        "header CRC32 mismatch (expected {:#010x}, got {:#010x})",
+                        header.header_crc32, computed
+                    )));
+                }
+                Ok(())
+            },
+        )?;
 
-        let hdr_len = std::mem::size_of::<DidxHeader>();
-        if mmap.len() < hdr_len {
-            return Err(IndexError::InvalidIndex("truncated .didx header".into()));
-        }
-        let header: DidxHeader = *bytemuck::try_from_bytes(&mmap[..hdr_len])
-            .map_err(|e| IndexError::InvalidIndex(format!("header cast error: {e}")))?;
-
-        if header.magic != DIDX_MAGIC {
-            return Err(IndexError::InvalidIndex(format!(
-                "invalid magic {:?} (expected {:?})",
-                header.magic, DIDX_MAGIC
-            )));
-        }
-        if header.format_version != DIDX_VERSION {
-            return Err(IndexError::InvalidIndex(format!(
-                "unsupported .didx version {} (expected {})",
-                header.format_version, DIDX_VERSION
-            )));
-        }
-        let sec_count = header.section_count as usize;
-        if sec_count != DidxSectionTag::COUNT {
-            return Err(IndexError::InvalidIndex(format!(
-                "unexpected section count {sec_count} (expected {})",
-                DidxSectionTag::COUNT
-            )));
-        }
-
-        let table_bytes = sec_count * std::mem::size_of::<SectionEntry>();
-        let hdr_and_table = hdr_len + table_bytes;
-        if mmap.len() < hdr_and_table {
-            return Err(IndexError::InvalidIndex("truncated section table".into()));
-        }
-        let table_slice: &[SectionEntry] =
-            bytemuck::try_cast_slice(&mmap[hdr_len..hdr_and_table])
-                .map_err(|e| IndexError::InvalidIndex(format!("section table cast error: {e}")))?;
-
-        let mut hdr_zero = header;
-        hdr_zero.header_crc32 = 0;
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(bytemuck::bytes_of(&hdr_zero));
-        hasher.update(bytemuck::cast_slice(table_slice));
-        let computed = hasher.finalize();
-        if computed != header.header_crc32 {
-            return Err(IndexError::InvalidIndex(format!(
-                "header CRC32 mismatch (expected {:#010x}, got {:#010x})",
-                header.header_crc32, computed
-            )));
-        }
-
-        let min_sec_off = align_up(hdr_and_table as u64, SECTION_ALIGN);
-        let file_len = mmap.len() as u64;
         let mut sections = [SectionEntry::zeroed(); DidxSectionTag::COUNT + 1];
         let mut seen = [false; DidxSectionTag::COUNT + 1];
-
-        for entry in table_slice {
-            if entry.byte_offset % SECTION_ALIGN != 0 {
-                return Err(IndexError::InvalidIndex(format!(
-                    "section {} offset {} not {SECTION_ALIGN}-byte aligned",
-                    entry.tag, entry.byte_offset
-                )));
-            }
-            if entry.byte_offset < min_sec_off {
-                return Err(IndexError::InvalidIndex(format!(
-                    "section {} overlaps header/table",
-                    entry.tag
-                )));
-            }
-            let end = entry
-                .byte_offset
-                .checked_add(entry.byte_len)
-                .ok_or_else(|| IndexError::InvalidIndex("section length overflow".into()))?;
-            if end > file_len {
-                return Err(IndexError::InvalidIndex(format!(
-                    "section {} extends past EOF",
-                    entry.tag
-                )));
-            }
+        for entry in container.entries() {
             let tag = DidxSectionTag::from_u32(entry.tag).ok_or_else(|| {
                 IndexError::InvalidIndex(format!("unknown section tag {}", entry.tag))
             })?;
@@ -556,6 +491,7 @@ impl MmapDidx {
             return Err(IndexError::InvalidIndex("missing required section".into()));
         }
 
+        let header = *container.header();
         let key_lo_width = if (header.flags & FLAG_KEY_LO_U8) != 0 {
             KeyLoWidth::U8
         } else if (header.flags & FLAG_KEY_LO_U16) != 0 {
@@ -573,8 +509,7 @@ impl MmapDidx {
         };
 
         let mut didx = Self {
-            mmap,
-            header,
+            container,
             sections,
             key_lo_width,
             key_lo_bits,
@@ -651,48 +586,38 @@ impl MmapDidx {
         self.chroms().iter().any(|c| c.is_spikein())
     }
 
-    /// Verify per-section CRC32 checksums across the entire file.
+    /// Verify per-section CRC32 checksums across the entire file in parallel via Rayon.
     pub fn verify_section_crcs(&self) -> Result<()> {
-        if (self.header.flags & FLAG_HAS_SECTION_CRC32) == 0 {
+        if (self.header().flags & FLAG_HAS_SECTION_CRC32) == 0 {
             return Ok(());
         }
-        for tag in DIDX_SECTION_ORDER {
-            let entry = &self.sections[tag as usize];
-            let bytes = self.section_bytes(tag);
-            let computed = crc32fast::hash(bytes);
-            if computed != entry.crc32 {
-                return Err(IndexError::InvalidIndex(format!(
-                    "section {:?} CRC32 mismatch (expected {:#010x}, got {:#010x})",
-                    tag, entry.crc32, computed
-                )));
-            }
-        }
+        self.container.verify_all_section_crcs()?;
         Ok(())
     }
 
     #[inline]
     pub fn file_size_bytes(&self) -> usize {
-        self.mmap.len()
+        self.container.file_size_bytes()
     }
 
     #[inline]
     pub fn header(&self) -> &DidxHeader {
-        &self.header
+        self.container.header()
     }
 
     #[inline]
     pub fn minimizer_k(&self) -> usize {
-        self.header.minimizer_k as usize
+        self.header().minimizer_k as usize
     }
 
     #[inline]
     pub fn minimizer_w(&self) -> usize {
-        self.header.minimizer_w as usize
+        self.header().minimizer_w as usize
     }
 
     #[inline]
     pub fn hash_bits(&self) -> u32 {
-        self.header.hash_bits as u32
+        self.header().hash_bits as u32
     }
 
     #[inline]
@@ -705,7 +630,7 @@ impl MmapDidx {
         let e = &self.sections[tag as usize];
         let s = e.byte_offset as usize;
         let len = e.byte_len as usize;
-        &self.mmap[s..s + len]
+        &self.container.as_bytes()[s..s + len]
     }
 
     #[inline]

@@ -3,7 +3,9 @@
 //! (`NRF`, `PBC1`, `PBC2`).
 
 use crate::AssayPreset;
-use drongo_index::seq::mix64;
+pub use genomics_core::umi::{
+    extract_umi_hash, paired_fragment_key, single_fragment_key, sum_base_qual, UmiMode,
+};
 use rustc_hash::FxHashMap;
 
 const NUM_SHARDS: usize = 256;
@@ -37,149 +39,6 @@ impl Tn5ShiftMode {
             Self::None
         }
     }
-}
-
-/// Optional UMI extraction mode from FASTQ read headers (matching Spurfowl).
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
-pub enum UmiMode {
-    #[default]
-    None,
-    ColonSuffix,
-    UnderscoreSuffix,
-    HeaderTag,
-    Auto,
-}
-
-impl UmiMode {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "none" | "off" => Some(Self::None),
-            "colon" | "colon-suffix" => Some(Self::ColonSuffix),
-            "underscore" | "underscore-suffix" => Some(Self::UnderscoreSuffix),
-            "tag" | "header-tag" | "rx" => Some(Self::HeaderTag),
-            "auto" => Some(Self::Auto),
-            _ => None,
-        }
-    }
-}
-
-/// Extract a 64-bit UMI hash from a FASTQ header line, or `0` if absent.
-#[inline]
-pub fn extract_umi_hash(header: &[u8], mode: UmiMode) -> u64 {
-    if mode == UmiMode::None || header.is_empty() {
-        return 0;
-    }
-    let clean = header.strip_prefix(b"@").unwrap_or(header);
-    let umi_slice = match mode {
-        UmiMode::None => None,
-        UmiMode::HeaderTag => find_header_tag_umi(clean),
-        UmiMode::ColonSuffix => find_suffix_umi(clean, b':'),
-        UmiMode::UnderscoreSuffix => find_suffix_umi(clean, b'_'),
-        UmiMode::Auto => find_header_tag_umi(clean)
-            .or_else(|| find_suffix_umi(clean, b'_'))
-            .or_else(|| find_suffix_umi(clean, b':')),
-    };
-    match umi_slice {
-        Some(u) => hash_umi_bytes(u),
-        None => 0,
-    }
-}
-
-fn find_header_tag_umi(header: &[u8]) -> Option<&[u8]> {
-    for tok in header.split(|&b| b == b' ' || b == b'\t') {
-        if let Some(rest) = tok
-            .strip_prefix(b"RX:Z:")
-            .or_else(|| tok.strip_prefix(b"UMI:Z:"))
-        {
-            if is_valid_umi(rest) {
-                return Some(rest);
-            }
-        }
-    }
-    None
-}
-
-fn find_suffix_umi(header: &[u8], sep: u8) -> Option<&[u8]> {
-    let first_tok = header.split(|&b| b == b' ' || b == b'\t').next()?;
-    let idx = first_tok.iter().rposition(|&b| b == sep)?;
-    let cand = &first_tok[idx + 1..];
-    if is_valid_umi(cand) {
-        Some(cand)
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn is_valid_umi(s: &[u8]) -> bool {
-    if s.len() < 4 || s.len() > 24 {
-        return false;
-    }
-    let mut bases = 0usize;
-    for &b in s {
-        match b {
-            b'A' | b'C' | b'G' | b'T' | b'N' | b'a' | b'c' | b'g' | b't' | b'n' => bases += 1,
-            b'+' | b'-' => {}
-            _ => return false,
-        }
-    }
-    bases >= 4
-}
-
-#[inline]
-fn hash_umi_bytes(umi: &[u8]) -> u64 {
-    let mut h = 0x9E37_79B9_7F4A_7C15u64;
-    for &b in umi {
-        let up = b.to_ascii_uppercase();
-        h = mix64(h ^ (up as u64));
-    }
-    if h == 0 { 1 } else { h }
-}
-
-/// Canonical 64-bit fragment deduplication key for a paired-end alignment (Picard unclipped 5').
-#[inline]
-pub fn paired_fragment_key(
-    chrom_id: u32,
-    r1_unclipped_5p: u32,
-    r2_unclipped_5p: u32,
-    is_f1r2: bool,
-    umi_hash: u64,
-) -> u64 {
-    let a = ((chrom_id as u64) << 33) | ((r1_unclipped_5p as u64) << 1) | (is_f1r2 as u64);
-    let b = ((r2_unclipped_5p as u64) << 1) | 0x8000_0000_0000_0000;
-    let base = mix64(a ^ mix64(b));
-    if umi_hash != 0 {
-        mix64(base ^ umi_hash)
-    } else {
-        base
-    }
-}
-
-/// Canonical 64-bit fragment deduplication key for a single-end alignment.
-#[inline]
-pub fn single_fragment_key(
-    chrom_id: u32,
-    unclipped_5p: u32,
-    is_rc: bool,
-    umi_hash: u64,
-) -> u64 {
-    let a = ((chrom_id as u64) << 33) | ((unclipped_5p as u64) << 1) | (is_rc as u64);
-    let base = mix64(a);
-    if umi_hash != 0 {
-        mix64(base ^ umi_hash)
-    } else {
-        base
-    }
-}
-
-/// Summed Phred base quality for ranking duplicate representatives (never alignment score!).
-#[inline]
-pub fn sum_base_qual(qual: &[u8]) -> u32 {
-    let mut s = 0u32;
-    for &q in qual {
-        s += q.saturating_sub(33) as u32;
-    }
-    s
 }
 
 /// Compact 16-byte unique nuclear fragment retained in memory for tracks, FRiP, QC, CNV & sweep DP.

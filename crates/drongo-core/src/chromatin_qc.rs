@@ -9,7 +9,7 @@ use drongo_index::{IntervalRecord, MmapDidx};
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use statrs::distribution::{DiscreteCDF, Poisson};
+use genomics_core::stats::poisson_sf;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -322,12 +322,8 @@ pub fn find_internal_enriched_windows(
                 let hi = (bi + HALF_WIN + 1).min(n_bins);
                 let local_mean = ((prefix[hi] - prefix[lo]) as f64) / ((hi - lo) as f64);
                 let lambda = genome_mean.max(local_mean).max(0.05);
-                // Upper-tail Poisson p-value P(X >= cnt | lambda) = 1 - CDF(cnt - 1)
-                let p_val = if let Ok(pois) = Poisson::new(lambda) {
-                    1.0 - pois.cdf((cnt - 1) as u64)
-                } else {
-                    1.0
-                };
+                // Upper-tail Poisson p-value P(X >= cnt | lambda) = P(X > cnt - 1 | lambda)
+                let p_val = poisson_sf((cnt - 1) as u64, lambda);
                 if p_val < 1e-5 {
                     let st = (bi as u32) * ENRICH_BIN_BP;
                     let en = (st + ENRICH_BIN_BP).min(c.length);

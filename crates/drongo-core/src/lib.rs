@@ -3,7 +3,7 @@
 //! cell-line authentication, DNA sex dosage, 18-locus STR, DNA CNV/ecDNA, variants,
 //! native WASP ASCA/ASB, cohort-merge, and compare).
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod ann;
 pub mod asca;
@@ -22,7 +22,8 @@ pub mod pipeline;
 pub mod str_profiler;
 pub mod tracks;
 pub mod variants;
-pub mod vector_cassettes;
+
+pub use genomics_qc::vector_cassettes;
 
 pub use ann::{
     bind_ann_to_didx, build_lann_from_files, AnnBinding, AnnDbKind, BuildDbConfig, BuildDbStats,
@@ -40,9 +41,10 @@ pub use cnv::{
 pub use compare::{run_compare, CompareConfig, CompareSummary};
 pub use fingerprint::{
     authenticate_sample, authenticate_sample_with_sex, infer_dna_sex, infer_dna_sex_from_100k_bins,
-    run_cohort_merge, write_fingerprint_tsv, write_fp_sites_tsv_gz, CohortMergeStats,
-    DnaSexQcReport, FingerprintConfig, FingerprintStatus, SampleFingerprintReport, SiteObsEvent,
-    TrackedSiteCounts, TrackedSiteIndex,
+    run_cohort_merge, write_fingerprint_tsv, write_fp_sites_tsv_gz, AnnFingerprintPanel,
+    AssayProfile, CohortMergeStats, DnaSexQcReport, FingerprintConfig, FingerprintStatus,
+    MmapFpdb, SampleFingerprintReport, SiteCounts, SiteObsEvent, TrackedSiteCounts,
+    TrackedSiteIndex,
 };
 pub use hic_dedup::{
     HicContact, HicContactSorter, HicWobbleDeduper, PairsGzWriter, Pass1ExactPairGate,
@@ -51,8 +53,8 @@ pub use hic_pipeline::run_hic_profile;
 pub use hic_qc::{write_hic_qc_reports, HicQcAccum, HicQcReport};
 pub use hic_sv::{write_trans_hubs_tsv, TransHubCall, TransSvMatrix};
 pub use microbial::{
-    summarize_microbial, write_microbial_tsv, MicrobialAccum, MicrobialQcReport,
-    MicrobialScreenIndex, SpikeInSpecies,
+    build_microbial_screen, default_classify_spikein, summarize_microbial, write_microbial_tsv,
+    MicrobialAccum, MicrobialQcReport, MicrobialScreenIndex, SpikeInSpecies,
 };
 pub use pipeline::{run_profile, ProfileConfig, ProfileOutputs};
 pub use str_profiler::{
@@ -73,6 +75,15 @@ pub type Result<T> = std::result::Result<T, DrongoError>;
 
 #[derive(Debug, Error)]
 pub enum DrongoError {
+    #[error("core error: {0}")]
+    Core(#[from] genomics_core::CoreError),
+
+    #[error("QC error: {0}")]
+    Qc(#[from] genomics_qc::QcError),
+
+    #[error("annotation DB error: {0}")]
+    Anno(#[from] genomics_anno::AnnoError),
+
     #[error("index error: {0}")]
     Index(#[from] drongo_index::IndexError),
 
