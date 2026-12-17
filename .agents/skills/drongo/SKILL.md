@@ -1,0 +1,188 @@
+---
+name: drongo
+description: >-
+  Use this skill when building whole-genome .didx v1 indexes, compiling shared .gann v1
+  annotation databases, or running single-pass, zero-BAM chromatin and 3D-genome profiling
+  and sample authentication directly from bulk short-read ATAC-seq, CUT&RUN, CUT&Tag,
+  ChIP-seq, Hi-C, or low-pass DNA/Input/IgG FASTQs with Drongo (`drongo index`,
+  `drongo inspect-index`, `drongo build-db`, `drongo inspect-db`, `drongo profile`,
+  `drongo str-merge`, `drongo cohort-qc`, `drongo compare`): emitting coordinate-sorted
+  BGZF .fragments.bed.gz, 4DN .pairs.gz (with ±wobble 2D dedup, P(s) decay, and
+  translocation / ecDNA trans-hub calling), and CPM or spike-in-normalized .bedGraph.gz /
+  BigWig v4 .bw tracks (feeding lanceotron-rs, MACS3, SEACR, cooler, or rusty-hiccups),
+  running zero-setup built-in DepMap cell-line authentication and Mycoplasma/viral/17-cassette
+  vector QC (or full -d .gann override), inferring DNA sex dosage, running 4-way cross-assay
+  cohort-qc across Drongo/Loris/Langur/Spurfowl, calling 18-locus forensic STRs, off-peak
+  CNVs/HomDels/ecDNA, accessible-region variants, WASP ASCA/ASB, or Case-vs-Control compare.
+---
+
+# Drongo Zero-BAM Chromatin & 3D-Genome Workflow
+
+**Drongo** (`v0.3.1`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
+
+## Scope & Tool Selection
+
+- **Use Drongo for:** Bulk short-read **ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C** (validated against `chromap` across 145.4M public K562 read pairs), and **low-pass DNA/Input/IgG** (CLI also exposes `--assay microc` and `--assay hichip` presets).
+- **Peak calling & 3D loop/matrix boundary:** Drongo does not replace dedicated peak callers or 3D loop/TAD callers. Pipe Drongo's `.fragments.bed.gz` or `.bw` directly into **`lanceotron-rs`** (or `MACS3` / `SEACR`), optionally passing the resulting `--peaks <bed>` back into `drongo profile` or `drongo compare`. Feed Drongo's 4DN BGZF `.pairs.gz` directly into **`rusty-hiccups`** (or `cooler cload pairs` / `Juicer`).
+- **Sibling suite selection:**
+  - **Drongo:** ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C, low-pass DNA/Input/IgG.
+  - **Loris:** bulk RNA-seq genomic profiling (variants, fusions, ASE/ASTS, CNVs, auth, microbial).
+  - **Spurfowl:** deep WES and targeted DNA panels (local haplotype assembly, Pair-HMM, HGVS, TMB/MSI).
+  - **Langur:** bulk RNA-seq splicing (`PSI`), 3'-UTR APA, circRNA, TPMs, and differential `BB-QLF`/`NB-QLF`.
+  - All four share canonical **`.gann v1`**, SAMv1 BGZF **`.fp_sites.tsv.gz`**, unified 2-line **`.qc.tsv`**, and **`cohort-qc`**.
+
+---
+
+## 1. Build & Verify a `.didx v1` Index (`index`, `inspect-index`)
+
+Supports optional GTF TSS extraction, ENCODE blacklist intervals, and co-indexed spike-in genomes (`--spikein <label>=<fasta>` repeatable, or `--spikein-prefix <prefix>`).
+
+```bash
+drongo index -t 16 \
+  --fasta GRCh38.fa.gz \
+  --gtf gencode.v49.basic.annotation.gtf.gz \
+  --blacklist hg38-blacklist.v2.bed.gz \
+  --spikein ecoli=ecoli_K12.fa.gz \
+  --spikein dm6=dm6.fa.gz \
+  -o grch38.didx
+
+# Verify header and Rayon-parallel per-section CRC32 integrity (~0.16 s warm on 4.55 GB GRCh38)
+drongo inspect-index -x grch38.didx --verify-crc
+```
+
+- Index tuning flags: `-k` (odd `5..=21`, default `17`), `-w` (default `10`; `8` enables 8-wide SWAR), `--max-occ` (default `500`).
+
+## 2. Optional: Build & Inspect a Shared `.gann v1` DB (`build-db`, `inspect-db`)
+
+`drongo profile` runs **zero-setup built-in QC by default** (180 GRCh38 DepMap SNPs × 1,042 cell lines, 8 *Mycoplasma* species, 6 viruses, and 17 PerturbAtlas vector cassettes). Build a canonical `.gann v1` (`GENANN01`) DB when you also want full gnomAD common-BAF sites (broadened single-pass VerifyBamID `Contam_Alpha` & WASP ASCA/ASB), k-mer spike-ins, or *Mus musculus* PDX screening. Legacy `.lann` and `.sann` DBs remain readable transparently.
+
+```bash
+drongo build-db \
+  --fasta GRCh38.fa.gz \
+  --gnomad gnomad_snps.tsv.gz \
+  --fp-snps fp_snps.tsv \
+  --cell-lines-gt depmap_gt.tsv.gz \
+  --cell-lines-meta Model.csv \
+  --microbial-manifest microbial_manifest.tsv \
+  --microbial-k 25 \
+  --microbial-stride-shift 2 \
+  -o grch38.gann
+
+# Inspect format, counts, parallel CRC32 checksums, and REF-base binding against .didx
+drongo inspect-db -d grch38.gann -x grch38.didx --verify-crc
+```
+
+## 3. Single-Sample Profiling (`drongo profile`)
+
+### Assay Presets (`--assay`)
+
+| Preset | Tn5 Shift | Default `min_mapq` | Primary Output | CNV Background |
+|---|---|---|---|---|
+| `atac` | `+4/−5` (`classical`) | `30` | `.fragments.bed.gz` | Off-peak background |
+| `cutrun` | `none` | `20` | `.fragments.bed.gz` (auto spike-in tracks) | Off-peak background |
+| `cuttag` | `+4/−5` (`classical`) | `20` | `.fragments.bed.gz` (auto spike-in tracks) | Off-peak background |
+| `chip` | `none` | `30` | `.fragments.bed.gz` | Off-peak background |
+| `wgs` | `none` | `20` | `.fragments.bed.gz` | All fragments |
+| `hic` *(validated)* / `microc` | `none` | `20` | 4DN `.pairs.gz` + `.hic_qc.tsv` + `.ps_curve.tsv` + `.trans_hubs.tsv` | Streaming anchors |
+| `hichip` | `none` | `20` | 4DN `.pairs.gz` + 1D `.fragments.bed.gz` / tracks | Off-peak 1D anchors |
+
+### Common Commands
+
+```bash
+# 1. Zero-setup ATAC-seq (built-in DepMap + Mycoplasma/viral/17-vector QC active by default)
+drongo profile -t 16 \
+  -x grch38.didx \
+  --assay atac \
+  --emit-bigwig \
+  -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz \
+  -o results/SAMPLE
+
+# 2. CUT&RUN with full .gann DB, automatic spike-in scaling, and SEACR/BigWig tracks
+drongo profile -t 16 \
+  -x grch38.didx \
+  -d grch38.gann \
+  --assay cutrun \
+  --emit-bedgraph --emit-bigwig \
+  -1 cutrun_R1.fastq.gz -2 cutrun_R2.fastq.gz \
+  -o results/CUTRUN_H3K4me3
+
+# 3. Validated 3D Hi-C: 4DN .pairs.gz, ±3 bp wobble dedup, P(s), trans-hubs, CNV, & auth
+drongo profile -t 16 \
+  -x grch38.didx \
+  -d grch38.gann \
+  --assay hic \
+  --walks-policy 5unique \
+  --hic-dedup-wobble 3 \
+  -1 hic_R1.fastq.gz -2 hic_R2.fastq.gz \
+  -o results/HIC_SAMPLE
+
+# 4. Disable built-in forensic QC when only alignments/tracks are needed
+drongo profile -t 16 -x grch38.didx --no-qc -1 r1.fq.gz -2 r2.fq.gz -o results/FAST_ONLY
+
+# 5. Zero-temp-disk interleaved PE streaming from sracha
+sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progress \
+  | drongo -t 12 profile -x grch38.didx -d grch38.gann \
+      --assay atac --interleaved -1 - --sample-name RUN --emit-bigwig -o results/RUN
+```
+
+### Key `profile` Flags
+- **QC & DB selection:** omit `-d` for built-in QC; pass `-d`/`--db <.gann>` for full override; pass `--no-qc` (without `-d`) to disable built-in QC (`FP_Status=Skipped`, `Contam_Status=Skipped`, `Mycoplasma_Status=Skipped`).
+- **UMI & trimming:** `--umi-mode none|colon|underscore|tag|auto` (default `none`), `--no-dedup`, `--no-adapter-trim`, `--keep-chrm`.
+- **Tracks & spike-ins:** `--emit-bedgraph`, `--emit-bigwig`, `--signal-mode fragment|cutsite`, `--track-norm cpm|spikein|raw|auto`, `--spikein-species auto|none|ecoli|yeast|dm6`, `--min-spikein-reads 500`.
+- **Peaks & module toggles:** `--peaks <bed[.gz]>`, `--fp-min-dp 3`, `--no-fragments`, `--no-str`, `--no-cnv`, `--no-variants`, `--no-wasp`.
+- **3D Hi-C options:** `--walks-policy 5unique|5any|all|mask`, `--hic-dedup-wobble 3`, `--emit-allele-pairs` (requires `-d`), `--max-hic-mem-mb 2048`, `--no-pairs`.
+
+## 4. Cross-Assay Cohort QC, STR Pooling & Paired Compare
+
+```bash
+# 4-way cross-assay donor kinship & QC across Drongo, Loris, Langur, and Spurfowl
+drongo cohort-qc \
+  -i results/atac/ results/hic/ results/loris/ results/langur/ results/spurfowl/ \
+  --kinship-min-dp 10 \
+  --min-shared-sites 15 \
+  -o results/cohort
+
+# Pool spanning-read STR histograms across shallow libraries (e.g. IgG + HA + ATAC)
+drongo str-merge \
+  -x grch38.didx \
+  --inputs results/IgG.str.tsv results/HA.str.tsv results/ATAC.str.tsv \
+  --str-db cellosaurus_str.tsv \
+  -o results/pooled.str.tsv
+
+# Paired Case-vs-Control comparison (same-donor check, differential variants/CNV/ASCA/signal)
+drongo compare \
+  --case results/RESISTANT \
+  --control results/PARENTAL \
+  --peaks consensus_peaks.bed \
+  --kinship-min-dp 5 \
+  --min-control-dp 10 \
+  -o results/RES_vs_PAR
+```
+
+- Lower `--kinship-min-dp` to `1`–`3` when linking ultra-shallow CUT&RUN `IgG` / `HA` or ChIP libraries in `cohort-qc`.
+
+---
+
+## 5. Output Schemas & Verification Checklist
+
+| Output File | Schema & Key Fields |
+|---|---|
+| `<prefix>.qc.tsv` | **Unified 2-line deterministic horizontal TSV** (no `Elapsed_Secs`). Leading 10 suite columns: `Sample`, `Total_Fragments`, `Mapped_Pct`, `Duplicate_Pct`, `Inferred_Sex`, `Contam_Alpha`, `Contam_Status`, `FP_Status`, `FP_TopMatch`, `Mycoplasma_Status`, followed by 27 chromatin/Hi-C metrics (`Assay`, `Unique_Fragments`, `TSS_Enrichment`, `FRiP`, `NRF`, `PBC1`, `PBC2`, `Insert_Mean`, `Insert_Median`, `ChrM_Pct`, `FP_Sites_Covered`, `FP_Top_LOD`, `FP_Mixture`, `Mycoplasma_RPM`, `Viral_Hits`, `Cross_Species_Hits`, `Vector_Hits`, `SpikeIn_Species`, `SpikeIn_Unique_Reads`, `Emitted_Variants`, `PASS_SNVs`, `PASS_Indels`, `ASCA_Tested`, `ASCA_Sig`, `CNV_Baseline_Mode`, `CNV_Altered_Arms`, `CNV_Focal_Amplicons`). |
+| `<prefix>.chromatin_qc.tsv` | Vertical `Metric\tValue` table: fragment counts, `NRF`/`PBC1`/`PBC2`, NFR/mono-/di-/tri-nucleosome fractions, `TSS_Enrichment`, internal/external `FRiP`, and spike-in scale factor. |
+| `<prefix>.hic_qc.tsv` & `.ps_curve.tsv` | 4DN pair breakdown (`UU`/`UR`/`RU`/`WW`/`MU`/`UM`/`MM`/`NU`/`UN`/`NN`), `Cis_Pct`, `Cis_GE_20kb_Pct`, `Trans_Pct`, `Duplicate_Pct`, and `log10` `P(s)` contact decay + local slope. |
+| `<prefix>.fragments.bed.gz` | Coordinate-sorted SAMv1 BGZF (`tabix`-indexable) nuclear fragments (`+4/−5` shifted on ATAC/CUT&Tag). |
+| `<prefix>.pairs.gz` | Coordinate-sorted, `±wobble`-deduped 4DN v1.0.0 BGZF contact pairs (optional `allele1`/`allele2` columns). |
+| `<prefix>.trans_hubs.tsv` | `2×2 Mb` inter-chromosomal translocation candidates (`Translocation_Candidate`) and `ecDNA_TransHub` calls. |
+| `<prefix>.bw` / `.bedGraph.gz` | UCSC BigWig v4 / BGZF coverage tracks (raw, CPM, or `10_000 / Unique_SpikeIn_Reads` spike-in scaled). |
+| `<prefix>.fp_sites.tsv.gz` & `.fingerprint.tsv` | Standardized SAMv1 BGZF `Chrom\tPos\tGT\tVAF\tDP` (bare-chrom normalized for cross-tool kinship) and ranked DepMap/CCLE matches, 2-line mixture, VerifyBamID `Contam_Alpha`, and DNA sex dosage. |
+| `<prefix>.microbial.tsv` | Spike-ins, *Mycoplasma* (genome-breadth rRNA guard), oncogenic/lab viruses, cross-species, and 17 PerturbAtlas cassettes (`>= 1.0 RPM` index-hopping guard). |
+| `<prefix>.str.tsv` | 18-locus forensic STRs (`AMEL` + 17 ATCC/CODIS loci) with repeat-count histograms and microvariants. |
+| `<prefix>.cnv.{arms,segments,amplicons}.tsv` | 39 autosomal arms, 7-state Beta-Binomial Viterbi HMM segments/cnLOH, and 25 kb `Focal_HomDel` / `Putative_ecDNA` calls. |
+| `<prefix>.variants.{tsv,vcf}.gz` | Accessible-region & regulatory-hotspot (`TERT`, `PLEKHS1`, `WDR74`, `SDHD`, `DPH3`, `LMO1`, `TAL1`) SNVs and left-normalized indels (BGZF VCFv4.2). |
+| `<prefix>.asca.snps.tsv.gz` | Selective whole-genome WASP allele-flip counts, calibrated `(p0_hat, rho_hat)` Beta-Binomial LRT, and BH FDR. |
+| `<out>.cohort_{qc,kinship,swaps}.tsv` | Merged cohort QC table, pairwise IBS / KING-robust `Kinship_Phi` matrix, and swap/contamination alerts. |
+
+### Verification Reminders
+1. Inspect `.qc.tsv` and `.chromatin_qc.tsv` (or `.hic_qc.tsv`) first (`TSS_Enrichment > 6–10` on strong ATAC, `Mycoplasma_Status`, `FP_Status`, `Contam_Alpha`, `Vector_Hits`).
+2. Confirm BGZF outputs (`.fragments.bed.gz`, `.pairs.gz`, `.fp_sites.tsv.gz`, `.variants.vcf.gz`) are non-empty and intact with `gzip -t`.
+3. Never commit or leave temporary `.sra`, `.fastq.gz`, or `.gtf.gz` files in workspaces after profiling.

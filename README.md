@@ -195,6 +195,19 @@ sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progres
 
 ---
 
+## AI Agent Skill
+
+Drongo ships a portable Agent Skill at [`.agents/skills/drongo/`](.agents/skills/drongo/SKILL.md) (CLI workflows, `.gann`/`.didx` setup, output schemas, and QC defaults) for Claude Code, Codex, Gemini CLI / Antigravity, and Cursor:
+
+```bash
+mkdir -p ~/.agents/skills ~/.claude/skills ~/.gemini/config/skills
+ln -s "$(pwd)/.agents/skills/drongo" ~/.agents/skills/drongo
+ln -s "$(pwd)/.agents/skills/drongo" ~/.claude/skills/drongo
+ln -s "$(pwd)/.agents/skills/drongo" ~/.gemini/config/skills/drongo
+```
+
+---
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
