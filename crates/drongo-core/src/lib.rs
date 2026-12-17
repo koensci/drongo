@@ -1,7 +1,7 @@
 //! `drongo-core`: Core zero-BAM chromatin profiling engine (fragments, bedGraph, BigWig,
 //! internal enriched-window FRiP & chromatin QC, spike-in/microbial/vector screen,
 //! cell-line authentication, DNA sex dosage, 18-locus STR, DNA CNV/ecDNA, variants,
-//! native WASP ASCA/ASB, cohort-merge, and compare).
+//! native WASP ASCA/ASB, cohort-qc, and compare).
 
 #![forbid(unsafe_code)]
 
@@ -26,8 +26,8 @@ pub mod variants;
 pub use genomics_qc::vector_cassettes;
 
 pub use ann::{
-    bind_ann_to_didx, build_lann_from_files, AnnBinding, AnnDbKind, BuildDbConfig, BuildDbStats,
-    CellLineGenotype, MmapAnn,
+    bind_ann_to_didx, build_gann_from_files, drongo_build_gann_config, AnnBinding, AnnDbKind,
+    AnnFormat, BuildGannConfig, BuildGannStats, CellLineGenotype, MmapAnn,
 };
 pub use asca::{
     benjamini_hochberg, call_asca, wasp_verify_paired, wasp_verify_single, write_asca_tsv_gz,
@@ -40,11 +40,13 @@ pub use cnv::{
 };
 pub use compare::{run_compare, CompareConfig, CompareSummary};
 pub use fingerprint::{
-    authenticate_sample, authenticate_sample_with_sex, infer_dna_sex, infer_dna_sex_from_100k_bins,
-    run_cohort_merge, write_fingerprint_tsv, write_fp_sites_tsv_gz, AnnFingerprintPanel,
-    AssayProfile, CohortMergeStats, DnaSexQcReport, FingerprintConfig, FingerprintStatus,
-    MmapFpdb, SampleFingerprintReport, SiteCounts, SiteObsEvent, TrackedSiteCounts,
-    TrackedSiteIndex,
+    authenticate_panel_with_sex, authenticate_sample, authenticate_sample_with_sex,
+    builtin_depmap_panel, discover_cohort_samples, infer_dna_sex, infer_dna_sex_from_100k_bins,
+    parse_qc_tsv, run_cohort_qc, write_fingerprint_tsv, write_fp_sites_tsv_gz,
+    write_fp_sites_tsv_gz_for_panel, AnnFingerprintPanel, AssayProfile, CohortKinshipRow,
+    CohortQcConfig, CohortQcStats, CohortSampleInput, DnaSexQcReport, FingerprintConfig,
+    FingerprintStatus, MmapFpdb, OwnedFpPanel, SampleFingerprintReport, SiteCounts, SiteObsEvent,
+    TrackedSiteCounts, TrackedSiteIndex, CANONICAL_QC_COLUMNS,
 };
 pub use hic_dedup::{
     HicContact, HicContactSorter, HicWobbleDeduper, PairsGzWriter, Pass1ExactPairGate,
@@ -53,8 +55,9 @@ pub use hic_pipeline::run_hic_profile;
 pub use hic_qc::{write_hic_qc_reports, HicQcAccum, HicQcReport};
 pub use hic_sv::{write_trans_hubs_tsv, TransHubCall, TransSvMatrix};
 pub use microbial::{
-    build_microbial_screen, default_classify_spikein, summarize_microbial, write_microbial_tsv,
-    MicrobialAccum, MicrobialQcReport, MicrobialScreenIndex, SpikeInSpecies,
+    build_microbial_screen, builtin_microbial_panel, builtin_microbial_screen,
+    default_classify_spikein, summarize_microbial, write_microbial_tsv, MicrobialAccum,
+    MicrobialQcReport, MicrobialScreenIndex, OwnedMicrobialPanel, SpikeInSpecies,
 };
 pub use pipeline::{run_profile, ProfileConfig, ProfileOutputs};
 pub use str_profiler::{

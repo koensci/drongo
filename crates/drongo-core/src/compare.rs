@@ -76,20 +76,9 @@ fn path_with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
 }
 
 fn load_kv_tsv(path: &Path) -> FxHashMap<String, String> {
-    let mut map = FxHashMap::default();
-    let Ok(f) = File::open(path) else {
-        return map;
-    };
-    for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
-        let s = line.trim();
-        if s.is_empty() || s.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = s.split_once('\t') {
-            map.insert(k.trim().to_owned(), v.trim().to_owned());
-        }
-    }
-    map
+    genomics_qc::cohort::parse_qc_tsv(path)
+        .map(|m| m.into_iter().collect())
+        .unwrap_or_default()
 }
 
 fn load_fp_sites(path: &Path, min_dp: u32) -> FxHashMap<(String, u32), (u8, f64, u32)> {

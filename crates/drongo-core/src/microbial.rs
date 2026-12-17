@@ -3,9 +3,10 @@
 //! with a thin [`build_microbial_screen`] adapter bridging [`MmapAnn`] -> [`MicrobialPanelView`].
 
 pub use genomics_qc::microbial::{
-    default_classify_spikein, default_classify_spikein as classify_spikein_kind, is_vector_taxon,
-    summarize_microbial, write_microbial_tsv, MicrobialAccum, MicrobialPanelView,
-    MicrobialQcReport, MicrobialScreenIndex, MicrobialTaxonInfo, MicrobialTaxonSummary,
+    builtin_microbial_panel, builtin_microbial_screen, default_classify_spikein,
+    default_classify_spikein as classify_spikein_kind, is_vector_taxon, summarize_microbial,
+    write_microbial_tsv, MicrobialAccum, MicrobialPanelView, MicrobialQcReport,
+    MicrobialScreenIndex, MicrobialTaxonInfo, MicrobialTaxonSummary, OwnedMicrobialPanel,
     SpikeInSpecies,
 };
 pub use genomics_qc::vector_cassettes::{BUILTIN_VECTOR_CASSETTES, GRCH38_COLLIDING_VECTOR_K21};

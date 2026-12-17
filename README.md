@@ -14,7 +14,7 @@
 
 Traditional chromatin and 3D-genome pipelines chain 8–10 external tools (`chromap`/`bowtie2`/`bwa-mem` + `samtools` + `Picard` + `pairtools` + `deepTools bamCoverage` + `ataqv` + `Somalier` + `Kraken2` + `CNVkit` + `GATK` + `WASP`) and burn tens of gigabytes of temporary BAM I/O.
 
-**Drongo v0.3.0** beats `chromap` on wall-clock speed across **ATAC-seq, CUT&RUN, ChIP-seq, and in situ Hi-C** while using **11–25× less dirty RAM** and **retaining base-level alignment information in memory during Pass 1** — emitting analysis-ready BGZF `.fragments.bed.gz` or 4DN `.pairs.gz`, CPM or spike-in-normalized `.bedGraph.gz` / BigWig v4 `.bw` tracks, ENCODE/4DN chromatin & Hi-C QC, `P(s)` contact decay, translocation & ecDNA trans-hub calls, DepMap cell-line authentication, 18-locus forensic STRs, off-peak DNA CNVs/HomDels/ecDNA, accessible-region variants, and native whole-genome WASP ASCA/ASB in **one zero-BAM pass**.
+**Drongo v0.3.1** beats `chromap` on wall-clock speed across **ATAC-seq, CUT&RUN, ChIP-seq, and in situ Hi-C** while using **11–25× less dirty RAM** and **retaining base-level alignment information in memory during Pass 1** — emitting analysis-ready BGZF `.fragments.bed.gz` or 4DN `.pairs.gz`, CPM or spike-in-normalized `.bedGraph.gz` / BigWig v4 `.bw` tracks, ENCODE/4DN chromatin & Hi-C QC, `P(s)` contact decay, translocation & ecDNA trans-hub calls, built-in zero-setup DepMap cell-line authentication & *Mycoplasma*/viral/17-cassette vector screening, 18-locus forensic STRs, off-peak DNA CNVs/HomDels/ecDNA, accessible-region variants, and native whole-genome WASP ASCA/ASB in **one zero-BAM pass**.
 
 ### Explicit Peak-Calling & Matrix Boundary
 Drongo intentionally does **not** compete with dedicated publication peak callers (`lanceotron-rs`, `MACS3`, `SEACR`, `GoPeaks`) or 3D loop/TAD callers (`cooler`, `Juicer`, `mustache`). Instead:
@@ -46,7 +46,7 @@ Every Drongo run below executes the **full `--db loris_grch38_v4_full.lann` zero
 * **Spike-In & Engineering Vector QC:** Auto-detected the real ***Drosophila melanogaster* spike-in** in `SRR41301417` (`69,225` unique reads, `SpikeIn_Active`) and the real CRISPR/lentiviral cassettes in `SRR36947330` (`SpCas9_core`, `PuroR_pac`, `G418R_neo`, `EGFP`, `mCherry`, `WPRE`, `84–99%` breadth) with **0 false hits** on unmodified Rao 2014 Hi-C.
 * **2M PE ATAC Micro-Benchmark (`EV_N_2_2M`, `-t 16`):** **`2.39 s`** default (**837k PE pairs/sec**, **4.8× faster than `chromap`'s `11.47 s`**, `336 MB` dirty RAM, `−51.5%` retired instructions vs v0.1.0).
 * **Strict Bitwise Thread Determinism (`-t 1 == -t 8 == -t 16`):** 100% SHA-256 bit-identical across all linear (13/13) and Hi-C (15/15) outputs (differing only in `Elapsed_Secs` and output sample prefix).
-* **What's New in v0.3.0:** Migrated shared DNA/QC/annotation infrastructure to `genomics-rs` `0.1.1` (`genomics-core`, `genomics-qc`, `genomics-anno`), enforcing `#![forbid(unsafe_code)]` with zero direct `memmap2` across all crates, dropping `statrs` completely via pure-Rust `poisson_sf`, migrating `MmapDidx` onto `ContainerReader` for Rayon-parallel CRC32 verification (`0.16 s` warm on 4.55 GB GRCh38 `.didx`), switching to single-pass VerifyBamID (`authenticate_sample_with_contam_sites`), and upgrading `.fp_sites.tsv.gz` to SAMv1 BGZF.
+* **What's New in v0.3.1:** Upgraded to `genomics-rs` `0.1.2`: canonical **`.gann v1` (`GENANN01`)** databases via shared `genomics_anno::build` (with backwards-compatible `.lann`/`.sann` reading), **built-in zero-setup DepMap (180 SNPs × 1,042 lines) + 8 *Mycoplasma* / 6 virus / 17-cassette vector QC** enabled by default (`--no-qc` to opt out, `-d <.gann>` for full override), unified 2-line deterministic `.qc.tsv` and shared `cohort-qc` (`-i`, `--kinship-min-dp`, `--min-shared-sites`, emitting `.cohort_{qc,kinship,swaps}.tsv`), harmonized CLI flags (`-d/--db`, `--cell-lines-gt`, `--cell-lines-meta`, `--microbial-stride-shift`), and GitHub Actions CI + 4-target prebuilt release workflows.
 
 ---
 
@@ -64,12 +64,12 @@ Every Drongo run below executes the **full `--db loris_grch38_v4_full.lann` zero
 
 3. **Spike-In Normalization & Microbial / Viral / 17-Cassette Vector Screen (`.microbial.tsv`)**
    - Supports both co-aligned spike-in genomes in `.didx` and deduplicated unmapped-read k-mer spike-ins (*E. coli*, *S. cerevisiae*, *Drosophila melanogaster*), emitting exact `SpikeIn_Scale_Factor = 10_000 / Unique_SpikeIn_Reads` used directly for `.bedGraph.gz`/`.bw` normalization and `drongo compare`.
-   - Screens unmapped reads against `.lann`/`.sann` panels (*Mycoplasma* with genome-breadth rRNA guard, `EBV`, `HPV16/18`, `SV40`, `HBV`, `Sendai`, *Mus musculus*) **plus** a built-in, zero-rebuild **17-cassette PerturbAtlas engineering/selection panel** (`PuroR_pac`, `BlastR_bsd`, `G418R_neo`, `HygroR_hph`, `EGFP`, `mCherry`, `WPRE`, `SpCas9_core`, `dCas9_Gilbert`, `3xHA_tag`, `3xFLAG_tag`, `Firefly_Luc2`, `Cre_P1`, `iCre`, `rtTA3`, `mAID_IAA17`, `mTagBFP2`) fronted by a 64 KiB blocked Bloom filter, cross-cassette disambiguation, GRCh38 21-mer subtraction, and a `1.0 RPM` NovaSeq index-hopping guard — 100% aligned with **Loris**.
+   - **Zero-setup built-in QC (enabled by default, no `-d` needed):** screens unmapped reads via `genomics-qc`'s embedded 8 *Mycoplasma* + 6 oncogenic/lab viruses (`EBV`, `HPV16/18`, `SV40`, `HBV`, `Sendai`) + **17-cassette PerturbAtlas engineering/selection panel** (`PuroR_pac`, `BlastR_bsd`, `G418R_neo`, `HygroR_hph`, `EGFP`, `mCherry`, `WPRE`, `SpCas9_core`, `dCas9_Gilbert`, `3xHA_tag`, `3xFLAG_tag`, `Firefly_Luc2`, `Cre_P1`, `iCre`, `rtTA3`, `mAID_IAA17`, `mTagBFP2`), fronted by a 64 KiB blocked Bloom filter with GRCh38 subtraction and a `1.0 RPM` NovaSeq index-hopping guard. Pass `-d <.gann>` for the full gnomAD / spike-in / *Mus musculus* panel, or `--no-qc` to disable built-in QC.
 
-4. **Cell-Line Authentication, Sex Dosage & Cross-Assay Kinship (`.fingerprint.tsv`, `.fp_sites.tsv.gz`, `drongo cohort-merge`)**
-   - Reuses Loris `.lann` / Spurfowl `.sann` DepMap/CCLE databases for Beta-Binomial LOD authentication, BIC-penalized 2-line mixture deconvolution, and reference-free `Contam_Alpha` MLE.
+4. **Cell-Line Authentication, Sex Dosage & Cross-Assay Kinship (`.fingerprint.tsv`, `.fp_sites.tsv.gz`, `drongo cohort-qc`)**
+   - **Zero-setup built-in DepMap/CCLE authentication (`180` GRCh38 SNPs × `1,042` cell lines)** runs automatically by default when `-d` is omitted (`--no-qc` to opt out); pass `-d <.gann>` (or legacy `.lann`/`.sann`) to add full gnomAD common-BAF sites for broadened single-pass VerifyBamID `Contam_Alpha` MLE and WASP ASCA/ASB.
    - SNP-independent autosomal-normalized `chrX`/`chrY` MSY DNA sex dosage (accurate even at `< 200k` reads on `IgG`/`HA` CUT&RUN).
-   - Emits **100% Loris-compatible `.fp_sites.tsv.gz`** and `.qc.tsv` so `drongo cohort-merge` (or `loris cohort-merge`) builds a unified **cross-assay donor kinship matrix across RNA-seq + ATAC-seq + CUT&RUN + ChIP-seq + Hi-C** in one command.
+   - Emits **standardized SAMv1 BGZF `.fp_sites.tsv.gz`** and unified 2-line horizontal **`.qc.tsv`** so `drongo cohort-qc` (or `loris cohort-qc` / `spurfowl cohort-qc`) builds a **3-way cross-assay donor kinship matrix across RNA-seq + WES/DNA + ATAC-seq + CUT&RUN + ChIP-seq + Hi-C** in one command.
 
 5. **In Silico 18-Locus Forensic STR Profiling (`.str.tsv`, `drongo str-merge`)**
    - Direct spanning-read (and PE-stitched) repeat-length genotyping across `AMEL` + 17 core ATCC/PowerPlex/CODIS autosomal STRs (`CSF1PO`, `D5S818`, `D7S820`, `D13S317`, `D16S539`, `TH01`, `TPOX`, `vWA`, `D3S1358`, `D8S1179`, `D18S51`, `D19S433`, `D21S11`, `D2S1338`, `FGA`, `Penta D`, `Penta E`) with microvariant support (`TH01 9.3`) and multi-library pooling (`drongo str-merge`).
@@ -119,7 +119,7 @@ drongo index -t 16 \
 # 2. Single-pass ATAC-seq profiling + BigWig v4 + DepMap auth + microbial/vector QC + CNVs + variants + WASP ASCA
 drongo profile -t 16 \
   -x grch38.didx \
-  --db loris_grch38_v4_full.lann \
+  -d grch38_full.gann \
   --assay atac \
   --emit-bigwig \
   -1 sample_R1.fastq.gz \
@@ -132,7 +132,7 @@ lanceotron-rs callPeaks results/SAMPLE.fragments.bed.gz -c 0.5 -o results/SAMPLE
 # 4. CUT&RUN with automatic spike-in track normalization and SEACR-ready bedGraph
 drongo profile -t 16 \
   -x grch38.didx \
-  --db loris_grch38_v4_full.lann \
+  -d grch38_full.gann \
   --assay cutrun \
   --emit-bedgraph --emit-bigwig \
   -1 cutrun_R1.fastq.gz -2 cutrun_R2.fastq.gz \
@@ -141,17 +141,18 @@ drongo profile -t 16 \
 # 5. Single-pass Hi-C / Micro-C / HiChIP: 4DN .pairs.gz + ±3bp wobble dedup + P(s) + trans-SV/ecDNA + DepMap/CNV
 drongo profile -t 16 \
   -x grch38.didx \
-  --db loris_grch38_v4_full.lann \
+  -d grch38_full.gann \
   --assay hic \
   --walks-policy 5unique \
   --hic-dedup-wobble 3 \
   -1 hic_R1.fastq.gz -2 hic_R2.fastq.gz \
   -o results/HIC_SAMPLE
 
-# 6. Unified cross-assay kinship across Drongo ATAC/CUT&RUN/ChIP/Hi-C + Loris RNA-seq profiles
-drongo cohort-merge \
-  --inputs results/atac_profiles/ results/cutrun_profiles/ results/hic_profiles/ results/loris_rnaseq_profiles/ \
+# 6. Unified cross-assay kinship across Drongo chromatin/Hi-C + Loris RNA-seq + Spurfowl WES/DNA + Langur
+drongo cohort-qc \
+  -i results/atac_profiles/ results/cutrun_profiles/ results/hic_profiles/ results/loris_rnaseq_profiles/ results/spurfowl_wes_profiles/ \
   --kinship-min-dp 3 \
+  --min-shared-sites 15 \
   -o results/cohort
 
 # 7. Pool STRs across shallow libraries (e.g. IgG + HA + ATAC)
@@ -168,7 +169,7 @@ drongo compare \
 ### Zero-Temp-Disk Streaming from `sracha`
 ```bash
 sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progress \
-  | drongo -t 12 profile -x grch38.didx --db loris_grch38_v4_full.lann \
+  | drongo -t 12 profile -x grch38.didx -d grch38_full.gann \
       --assay atac --interleaved -1 - --sample-name RUN --emit-bigwig -o results/RUN
 ```
 
@@ -184,9 +185,9 @@ sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progres
 | `<prefix>.chromatin_qc.tsv` | Insert-size NFR/nucleosome periodicity, TSS enrichment, `chrM %`, NRF/PBC1/PBC2, FRiP, spike-in scale |
 | `<prefix>.hic_qc.tsv` & `.ps_curve.tsv` | 4DN Hi-C pair-type breakdown (`UU`/`UR`/`RU`/`WW`), `cis`/`trans`/`cis≥20kb`, `P(s)` decay & local slope |
 | `<prefix>.trans_hubs.tsv` | `2×2 Mb` inter-chromosomal translocation candidates (`t(9;22)`, `t(11;22)`) & `ecDNA_TransHub` calls |
-| `<prefix>.qc.tsv` | Loris-compatible single-sample summary (`Inferred_Sex`, `FP_Status`, `Mycoplasma_Status`, `Viral_Hits`, `Vector_Hits`, `CNV_Baseline_Mode`, `Emitted_Variants`) |
+| `<prefix>.qc.tsv` | Unified 2-line horizontal QC table (shared 10-column schema across Drongo/Loris/Spurfowl + chromatin/Hi-C metrics; deterministic) |
 | `<prefix>.microbial.tsv` | Spike-ins, *Mycoplasma*, oncogenic/lab viruses, cross-species, and 17 built-in PerturbAtlas cassettes |
-| `<prefix>.fingerprint.tsv` & `.fp_sites.tsv.gz` | DepMap/CCLE cell-line ID, 2-line mixture, `Contam_Alpha`, and Loris-compatible kinship sites |
+| `<prefix>.fingerprint.tsv` & `.fp_sites.tsv.gz` | DepMap/CCLE cell-line ID, 2-line mixture, `Contam_Alpha`, and standardized SAMv1 BGZF kinship sites |
 | `<prefix>.str.tsv` | 18-locus forensic STR calls (`AMEL` + 17 CODIS/ATCC STRs) with repeat histograms |
 | `<prefix>.cnv.{arms,segments,amplicons}.tsv` | 7-state HMM off-peak DNA CNVs, cnLOH, focal `25 kb` HomDels, and `Putative_ecDNA` |
 | `<prefix>.variants.{tsv,vcf}.gz` | Accessible-region & regulatory-hotspot SNVs/left-normalized indels (BGZF VCFv4.2) |

@@ -14,14 +14,15 @@ use crate::ann::{bind_ann_to_didx, MmapAnn};
 use crate::asca::{call_asca, write_asca_tsv_gz, AscaConfig};
 use crate::chromatin_qc::{
     compute_tss_enrichment, count_blacklist_fragments, count_fragments_in_windows,
-    find_internal_enriched_windows, load_peaks_bed, write_loris_compat_qc_tsv, ChromatinQcReport,
+    find_internal_enriched_windows, load_peaks_bed, write_unified_qc_tsv, ChromatinQcReport,
     EnrichedWindow, InsertSizeQc,
 };
 use crate::cnv::{call_dna_cnv, call_dna_cnv_from_bins, write_cnv_reports, CnvConfig};
 use crate::fingerprint::{
-    authenticate_sample_with_sex, infer_dna_sex_from_100k_bins, write_fingerprint_tsv,
-    write_fp_sites_tsv_gz, AssayProfile, FingerprintConfig, SiteObsEvent, TrackedSiteCounts,
-    TrackedSiteIndex,
+    authenticate_panel_with_sex, authenticate_sample_with_sex, builtin_depmap_panel,
+    infer_dna_sex_from_100k_bins, write_fingerprint_tsv, write_fp_sites_tsv_gz,
+    write_fp_sites_tsv_gz_for_panel, AssayProfile, FingerprintConfig, SiteObsEvent,
+    TrackedSiteCounts, TrackedSiteIndex,
 };
 use crate::hic_dedup::{
     merge_anchor_allele, HicContact, HicContactSorter, HicWobbleDeduper, PairsGzWriter,
@@ -30,8 +31,8 @@ use crate::hic_dedup::{
 use crate::hic_qc::{write_hic_qc_reports, HicQcAccum, HicQcReport};
 use crate::hic_sv::{write_trans_hubs_tsv, TransSvMatrix};
 use crate::microbial::{
-    build_microbial_screen, summarize_microbial, write_microbial_tsv, MicrobialAccum,
-    MicrobialScreenIndex, SpikeInSpecies,
+    build_microbial_screen, builtin_microbial_panel, builtin_microbial_screen, summarize_microbial,
+    write_microbial_tsv, MicrobialAccum, MicrobialScreenIndex, SpikeInSpecies,
 };
 use crate::pipeline::{ProfileConfig, ProfileOutputs};
 use crate::str_profiler::{call_str_genotypes, write_str_tsv, StrAccum, StrProfilerIndex};
@@ -105,7 +106,7 @@ fn process_hic_subchunk(
     cfg: &ProfileConfig,
     tracked: Option<&TrackedSiteIndex>,
     var_target: Option<&VariantTargetIndex>,
-    microbial: &MicrobialScreenIndex<'_>,
+    microbial: Option<&MicrobialScreenIndex<'_>>,
     str_idx: &StrProfilerIndex,
     num_taxa: usize,
     hic_scratch: &mut HicAlignScratch,
@@ -167,15 +168,21 @@ fn process_hic_subchunk(
 
         // Screen unmapped mates (`NN` / `NU` / `UN`) for microbial/viral/spike-in/17-cassette vectors
         if out.r1_segs.is_empty() && out.r2_segs.is_empty() {
-            microbial.screen_unmapped_pair(s1, s2, &mut res.microbial_acc);
+            if let Some(mic) = microbial {
+                mic.screen_unmapped_pair(s1, s2, &mut res.microbial_acc);
+            }
             continue;
         } else if out.r1_segs.is_empty() {
             res.mapped_pairs += 1;
-            microbial.screen_unmapped_pair(s1, &[], &mut res.microbial_acc);
+            if let Some(mic) = microbial {
+                mic.screen_unmapped_pair(s1, &[], &mut res.microbial_acc);
+            }
             continue;
         } else if out.r2_segs.is_empty() {
             res.mapped_pairs += 1;
-            microbial.screen_unmapped_pair(s2, &[], &mut res.microbial_acc);
+            if let Some(mic) = microbial {
+                mic.screen_unmapped_pair(s2, &[], &mut res.microbial_acc);
+            }
             continue;
         }
         res.mapped_pairs += 1;
@@ -454,18 +461,24 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
         Some(p) => Some(MmapAnn::open(p)?),
         None => None,
     };
+    let use_builtin_qc = ann_opt.is_none() && cfg.enable_builtin_qc;
+    let qc_skipped = ann_opt.is_none() && !cfg.enable_builtin_qc;
+    let builtin_fp_opt = use_builtin_qc.then(builtin_depmap_panel);
     let (ann_binding_opt, tracked_opt) = if let Some(ref ann) = ann_opt {
         let binding = bind_ann_to_didx(ann, didx)?;
         if binding.ref_sites_checked > 0
             && binding.ref_sites_mismatched * 20 > binding.ref_sites_checked
         {
             eprintln!(
-                "warning: .lann/.sann REF-base mismatch rate high ({}/{}) against .didx — verify genome build match!",
+                "warning: .gann/.lann/.sann REF-base mismatch rate high ({}/{}) against .didx — verify genome build match!",
                 binding.ref_sites_mismatched, binding.ref_sites_checked
             );
         }
         let tr = TrackedSiteIndex::build(didx, ann, &binding);
         (Some(binding), Some(tr))
+    } else if let Some(builtin_fp) = builtin_fp_opt {
+        let tr = TrackedSiteIndex::build_from_fp_panel(didx, builtin_fp);
+        (None, Some(tr))
     } else {
         (None, None)
     };
@@ -479,8 +492,20 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     } else {
         None
     };
-    let microbial_screen = build_microbial_screen(ann_opt.as_ref());
-    let num_taxa = ann_opt.as_ref().map_or(0, |a| a.microbial_taxa().len());
+    let custom_microbial_screen = ann_opt.as_ref().map(|a| build_microbial_screen(Some(a)));
+    let microbial_screen_opt: Option<&MicrobialScreenIndex<'_>> =
+        match custom_microbial_screen.as_ref() {
+            Some(s) => Some(s),
+            None if use_builtin_qc => Some(builtin_microbial_screen()),
+            None => None,
+        };
+    let num_taxa = if let Some(ref a) = ann_opt {
+        a.microbial_taxa().len()
+    } else if use_builtin_qc {
+        builtin_microbial_panel().taxa.len()
+    } else {
+        0
+    };
     let str_idx = StrProfilerIndex::from_didx(didx);
 
     let n_threads = rayon::current_num_threads().max(1);
@@ -682,7 +707,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
                         cfg,
                         tracked_opt.as_ref(),
                         var_target_opt.as_ref(),
-                        &microbial_screen,
+                        microbial_screen_opt,
                         &str_idx,
                         num_taxa,
                         hic_sc,
@@ -1002,17 +1027,18 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     // Phase 2: Summarize microbial / viral / 17-cassette vectors / spike-ins
     let requested_kmer_spikein =
         SpikeInSpecies::parse(&cfg.spikein_species).unwrap_or(SpikeInSpecies::Auto);
-    let microbial_report = summarize_microbial(
-        &microbial_screen,
-        &microbial_acc,
-        total_pairs,
-        requested_kmer_spikein,
-        cfg.min_spikein_reads,
-    );
-    let has_microbial_output = ann_opt.is_some() || !microbial_report.all_detected.is_empty();
-    if has_microbial_output {
+    let microbial_report_opt = microbial_screen_opt.map(|screen| {
+        summarize_microbial(
+            screen,
+            &microbial_acc,
+            total_pairs,
+            requested_kmer_spikein,
+            cfg.min_spikein_reads,
+        )
+    });
+    if let Some(ref rep) = microbial_report_opt {
         let mic_path = PathBuf::from(format!("{}.microbial.tsv", cfg.out_prefix.display()));
-        write_microbial_tsv(&mic_path, &microbial_report)?;
+        write_microbial_tsv(&mic_path, rep)?;
     }
 
     // Resolve spike-in counts & scale factor (native `.didx` > `.lann` k-mer)
@@ -1050,11 +1076,14 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     let (spikein_species, spikein_unique_reads, spikein_scale_factor) =
         if native_sp_scale.is_some() {
             (native_sp_name, native_sp_unique, native_sp_scale)
-        } else if microbial_report.spikein_scale_factor.is_some() {
+        } else if let Some(mr) = microbial_report_opt
+            .as_ref()
+            .filter(|m| m.spikein_scale_factor.is_some())
+        {
             (
-                microbial_report.spikein_species.clone(),
-                microbial_report.spikein_unique_reads,
-                microbial_report.spikein_scale_factor,
+                mr.spikein_species.clone(),
+                mr.spikein_unique_reads,
+                mr.spikein_scale_factor,
             )
         } else {
             ("None".to_owned(), 0u64, None)
@@ -1166,8 +1195,8 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
         tracked_opt.as_ref(),
         &site_counts,
     );
-    let fingerprint_report = match (ann_opt.as_ref(), tracked_opt.as_ref()) {
-        (Some(ann), Some(tr)) => {
+    let fingerprint_report = match (ann_opt.as_ref(), builtin_fp_opt, tracked_opt.as_ref()) {
+        (Some(ann), _, Some(tr)) => {
             let mut fp_cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
             fp_cfg.min_dp = cfg.fp_min_dp;
             let rep = authenticate_sample_with_sex(ann, tr, &site_counts, sex_qc.clone(), &fp_cfg);
@@ -1175,6 +1204,22 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
             write_fingerprint_tsv(&fp_path, &cfg.sample_name, &rep)?;
             let sites_path = PathBuf::from(format!("{}.fp_sites.tsv.gz", cfg.out_prefix.display()));
             let _ = write_fp_sites_tsv_gz(&sites_path, didx, ann, tr, &site_counts, 1)?;
+            Some(rep)
+        }
+        (None, Some(builtin_fp), Some(tr)) => {
+            let mut fp_cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
+            fp_cfg.min_dp = cfg.fp_min_dp;
+            let rep = authenticate_panel_with_sex(
+                builtin_fp,
+                tr,
+                &site_counts,
+                sex_qc.clone(),
+                &fp_cfg,
+            );
+            let fp_path = PathBuf::from(format!("{}.fingerprint.tsv", cfg.out_prefix.display()));
+            write_fingerprint_tsv(&fp_path, &cfg.sample_name, &rep)?;
+            let sites_path = PathBuf::from(format!("{}.fp_sites.tsv.gz", cfg.out_prefix.display()));
+            let _ = write_fp_sites_tsv_gz_for_panel(&sites_path, builtin_fp, tr, &site_counts, 1)?;
             Some(rep)
         }
         _ => None,
@@ -1305,7 +1350,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     );
     write_hic_qc_reports(&cfg.out_prefix, &hic_qc_report)?;
 
-    // Build unified Loris/Drongo-compatible `.qc.tsv` summary
+    // Build unified 2-line horizontal `.qc.tsv` summary
     let tot_contacts = hic_qc_report.accum.unique_contacts + hic_qc_report.accum.duplicate_contacts;
     let nrf = if tot_contacts > 0 {
         (hic_qc_report.accum.unique_contacts as f64) / (tot_contacts as f64)
@@ -1367,16 +1412,12 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
         elapsed_secs,
     };
     let lqc_path = PathBuf::from(format!("{}.qc.tsv", cfg.out_prefix.display()));
-    write_loris_compat_qc_tsv(
+    write_unified_qc_tsv(
         &lqc_path,
         &qc,
         &sex_qc,
         fingerprint_report.as_ref(),
-        if has_microbial_output {
-            Some(&microbial_report)
-        } else {
-            None
-        },
+        microbial_report_opt.as_ref(),
         cnv_report.as_ref(),
         if cfg.emit_variants {
             Some(&variants)
@@ -1384,6 +1425,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
             None
         },
         asca_report.as_ref(),
+        qc_skipped,
     )?;
 
     Ok(ProfileOutputs {
@@ -1395,11 +1437,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
         circular_rf_pairs: Vec::new(),
         sex_qc,
         fingerprint: fingerprint_report,
-        microbial: if has_microbial_output {
-            Some(microbial_report)
-        } else {
-            None
-        },
+        microbial: microbial_report_opt,
         str_report,
         cnv_report,
         variants,
@@ -1413,7 +1451,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ann::{build_lann_from_files, BuildDbConfig};
+    use crate::ann::{build_gann_from_files, drongo_build_gann_config, BuildGannConfig};
     use crate::pipeline::run_profile;
     use drongo_align::WalksPolicy;
     use drongo_index::seq::revcomp;
@@ -1488,11 +1526,11 @@ mod tests {
             )
             .unwrap();
         }
-        build_lann_from_files(
+        build_gann_from_files(
             &lann_path,
-            &BuildDbConfig {
+            &BuildGannConfig {
                 fp_snps_path: Some(fp_path),
-                ..BuildDbConfig::default()
+                ..drongo_build_gann_config()
             },
         )
         .unwrap();

@@ -7,20 +7,21 @@ use crate::ann::{bind_ann_to_didx, MmapAnn};
 use crate::asca::{call_asca, write_asca_tsv_gz, AscaConfig, AscaReport};
 use crate::chromatin_qc::{
     compute_tss_enrichment, count_blacklist_fragments, count_fragments_in_windows,
-    find_internal_enriched_windows, load_peaks_bed, write_chromatin_qc_tsv,
-    write_loris_compat_qc_tsv, ChromatinQcReport, EnrichedWindow, InsertSizeQc,
+    find_internal_enriched_windows, load_peaks_bed, write_chromatin_qc_tsv, write_unified_qc_tsv,
+    ChromatinQcReport, EnrichedWindow, InsertSizeQc,
 };
 use crate::cnv::{call_dna_cnv, write_cnv_reports, CnvConfig, CnvReport};
 use crate::fingerprint::{
-    authenticate_sample, infer_dna_sex, write_fingerprint_tsv, write_fp_sites_tsv_gz,
-    AssayProfile, DnaSexQcReport, FingerprintConfig, SampleFingerprintReport, SiteObsEvent,
-    TrackedSiteCounts, TrackedSiteIndex,
+    authenticate_panel_with_sex, authenticate_sample, builtin_depmap_panel, infer_dna_sex,
+    write_fingerprint_tsv, write_fp_sites_tsv_gz, write_fp_sites_tsv_gz_for_panel, AssayProfile,
+    DnaSexQcReport, FingerprintConfig, SampleFingerprintReport, SiteObsEvent, TrackedSiteCounts,
+    TrackedSiteIndex,
 };
 use crate::hic_qc::HicQcReport;
 use crate::hic_sv::TransHubCall;
 use crate::microbial::{
-    build_microbial_screen, summarize_microbial, write_microbial_tsv, MicrobialAccum,
-    MicrobialQcReport, MicrobialScreenIndex, SpikeInSpecies,
+    build_microbial_screen, builtin_microbial_panel, builtin_microbial_screen, summarize_microbial,
+    write_microbial_tsv, MicrobialAccum, MicrobialQcReport, MicrobialScreenIndex, SpikeInSpecies,
 };
 use crate::str_profiler::{
     call_str_genotypes, write_str_tsv, StrAccum, StrProfileReport, StrProfilerIndex,
@@ -73,6 +74,9 @@ pub struct ProfileConfig {
     pub spikein_species: String,
     pub min_spikein_reads: u64,
     pub ann_db: Option<PathBuf>,
+    /// Enable zero-setup built-in DepMap (180 SNPs × 1,042 lines) + Mycoplasma/viral/17-cassette
+    /// vector QC when `ann_db` is `None` (default `true`; disable via `--no-qc`).
+    pub enable_builtin_qc: bool,
     pub fp_min_dp: u32,
     pub emit_str: bool,
     pub emit_cnv: bool,
@@ -130,6 +134,7 @@ impl ProfileConfig {
             spikein_species: "auto".to_owned(),
             min_spikein_reads: 500,
             ann_db: None,
+            enable_builtin_qc: true,
             fp_min_dp: 3,
             emit_str: true,
             emit_cnv: true,
@@ -326,7 +331,7 @@ fn process_paired_subchunk(
     cfg: &ProfileConfig,
     tracked: Option<&TrackedSiteIndex>,
     var_target: Option<&VariantTargetIndex>,
-    microbial: &MicrobialScreenIndex<'_>,
+    microbial: Option<&MicrobialScreenIndex<'_>>,
     str_idx: &StrProfilerIndex,
     num_taxa: usize,
     scratch: &mut AlignScratch,
@@ -527,14 +532,18 @@ fn process_paired_subchunk(
                     }
                 }
                 // Screen the unmapped mate for viruses/vectors/microbes
-                if !has_r1 {
-                    microbial.screen_unmapped_pair(s1, &[], &mut res.microbial_acc);
-                } else if !has_r2 {
-                    microbial.screen_unmapped_pair(s2, &[], &mut res.microbial_acc);
+                if let Some(mic) = microbial {
+                    if !has_r1 {
+                        mic.screen_unmapped_pair(s1, &[], &mut res.microbial_acc);
+                    } else if !has_r2 {
+                        mic.screen_unmapped_pair(s2, &[], &mut res.microbial_acc);
+                    }
                 }
             }
             PairedAlignOutcome::Unmapped => {
-                microbial.screen_unmapped_pair(s1, s2, &mut res.microbial_acc);
+                if let Some(mic) = microbial {
+                    mic.screen_unmapped_pair(s1, s2, &mut res.microbial_acc);
+                }
             }
         }
     }
@@ -551,7 +560,7 @@ fn process_single_subchunk(
     cfg: &ProfileConfig,
     tracked: Option<&TrackedSiteIndex>,
     var_target: Option<&VariantTargetIndex>,
-    microbial: &MicrobialScreenIndex<'_>,
+    microbial: Option<&MicrobialScreenIndex<'_>>,
     str_idx: &StrProfilerIndex,
     num_taxa: usize,
     scratch: &mut AlignScratch,
@@ -669,8 +678,8 @@ fn process_single_subchunk(
                 has_umi: umi != 0,
                 frag,
             });
-        } else {
-            microbial.screen_unmapped_pair(s1, &[], &mut res.microbial_acc);
+        } else if let Some(mic) = microbial {
+            mic.screen_unmapped_pair(s1, &[], &mut res.microbial_acc);
         }
     }
     res
@@ -694,21 +703,29 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
         None => None,
     };
 
-    // Optional `.lann`/`.sann` annotation DB binding for Phase 2 forensics, microbial & k-mer spike-in
+    // Optional external `.gann`/`.lann`/`.sann` DB override; otherwise use lazy built-in
+    // GRCh38 DepMap (180 SNPs × 1,042 lines) + Mycoplasma/viral/17-cassette vector QC by default
+    // (unless `--no-qc` is passed).
     let ann_opt = match cfg.ann_db.as_deref() {
         Some(p) => Some(MmapAnn::open(p)?),
         None => None,
     };
+    let use_builtin_qc = ann_opt.is_none() && cfg.enable_builtin_qc;
+    let qc_skipped = ann_opt.is_none() && !cfg.enable_builtin_qc;
+    let builtin_fp_opt = use_builtin_qc.then(builtin_depmap_panel);
     let (ann_binding_opt, tracked_opt) = if let Some(ref ann) = ann_opt {
         let binding = bind_ann_to_didx(ann, didx)?;
         if binding.ref_sites_checked > 0 && binding.ref_sites_mismatched * 20 > binding.ref_sites_checked {
             eprintln!(
-                "warning: .lann/.sann REF-base mismatch rate high ({}/{}) against .didx — verify genome build match!",
+                "warning: .gann/.lann/.sann REF-base mismatch rate high ({}/{}) against .didx — verify genome build match!",
                 binding.ref_sites_mismatched, binding.ref_sites_checked
             );
         }
         let tr = TrackedSiteIndex::build(didx, ann, &binding);
         (Some(binding), Some(tr))
+    } else if let Some(builtin_fp) = builtin_fp_opt {
+        let tr = TrackedSiteIndex::build_from_fp_panel(didx, builtin_fp);
+        (None, Some(tr))
     } else {
         (None, None)
     };
@@ -722,8 +739,20 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
     } else {
         None
     };
-    let microbial_screen = build_microbial_screen(ann_opt.as_ref());
-    let num_taxa = ann_opt.as_ref().map_or(0, |a| a.microbial_taxa().len());
+    let custom_microbial_screen = ann_opt.as_ref().map(|a| build_microbial_screen(Some(a)));
+    let microbial_screen_opt: Option<&MicrobialScreenIndex<'_>> =
+        match custom_microbial_screen.as_ref() {
+            Some(s) => Some(s),
+            None if use_builtin_qc => Some(builtin_microbial_screen()),
+            None => None,
+        };
+    let num_taxa = if let Some(ref a) = ann_opt {
+        a.microbial_taxa().len()
+    } else if use_builtin_qc {
+        builtin_microbial_panel().taxa.len()
+    } else {
+        0
+    };
     let str_idx = StrProfilerIndex::from_didx(didx);
 
     let n_threads = rayon::current_num_threads().max(1);
@@ -818,7 +847,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
                             cfg,
                             tracked_opt.as_ref(),
                             vt_ref,
-                            &microbial_screen,
+                            microbial_screen_opt,
                             &str_idx,
                             num_taxa,
                             scratch,
@@ -967,7 +996,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
                             cfg,
                             tracked_opt.as_ref(),
                             vt_ref,
-                            &microbial_screen,
+                            microbial_screen_opt,
                             &str_idx,
                             num_taxa,
                             scratch,
@@ -1139,17 +1168,18 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
     // Phase 2: Summarize microbial / viral / selection-vector / k-mer spike-in detections
     let requested_kmer_spikein =
         SpikeInSpecies::parse(&cfg.spikein_species).unwrap_or(SpikeInSpecies::Auto);
-    let microbial_report = summarize_microbial(
-        &microbial_screen,
-        &microbial_acc,
-        total_pairs,
-        requested_kmer_spikein,
-        cfg.min_spikein_reads,
-    );
-    let has_microbial_output = ann_opt.is_some() || !microbial_report.all_detected.is_empty();
-    if has_microbial_output {
+    let microbial_report_opt = microbial_screen_opt.map(|screen| {
+        summarize_microbial(
+            screen,
+            &microbial_acc,
+            total_pairs,
+            requested_kmer_spikein,
+            cfg.min_spikein_reads,
+        )
+    });
+    if let Some(ref rep) = microbial_report_opt {
         let mic_path = PathBuf::from(format!("{}.microbial.tsv", cfg.out_prefix.display()));
-        write_microbial_tsv(&mic_path, &microbial_report)?;
+        write_microbial_tsv(&mic_path, rep)?;
     }
 
     // Resolve spike-in counts & scale factor:
@@ -1206,11 +1236,14 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
     let (spikein_species, spikein_unique_reads, spikein_scale_factor) =
         if native_sp_scale.is_some() {
             (native_sp_name, native_sp_unique, native_sp_scale)
-        } else if microbial_report.spikein_scale_factor.is_some() {
+        } else if let Some(mr) = microbial_report_opt
+            .as_ref()
+            .filter(|m| m.spikein_scale_factor.is_some())
+        {
             (
-                microbial_report.spikein_species.clone(),
-                microbial_report.spikein_unique_reads,
-                microbial_report.spikein_scale_factor,
+                mr.spikein_species.clone(),
+                mr.spikein_unique_reads,
+                mr.spikein_scale_factor,
             )
         } else {
             ("None".to_owned(), 0u64, None)
@@ -1339,9 +1372,9 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
         elapsed_secs,
     };
 
-    // Phase 2: Cell-line authentication, Loris-compatible `.fp_sites.tsv.gz`, DNA sex dosage, and 18-locus STR
-    let (sex_qc, fingerprint_report) = match (ann_opt.as_ref(), tracked_opt.as_ref()) {
-        (Some(ann), Some(tr)) => {
+    // Phase 2: Cell-line authentication, standardized BGZF `.fp_sites.tsv.gz`, DNA sex dosage, and 18-locus STR
+    let (sex_qc, fingerprint_report) = match (ann_opt.as_ref(), builtin_fp_opt, tracked_opt.as_ref()) {
+        (Some(ann), _, Some(tr)) => {
             let mut fp_cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
             fp_cfg.min_dp = cfg.fp_min_dp;
             let rep = authenticate_sample(didx, ann, tr, &site_counts, &nuclear_frags, &fp_cfg);
@@ -1350,6 +1383,23 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
             let sites_path = PathBuf::from(format!("{}.fp_sites.tsv.gz", cfg.out_prefix.display()));
             let _ = write_fp_sites_tsv_gz(&sites_path, didx, ann, tr, &site_counts, 1)?;
             let sex = rep.sex_qc.clone().unwrap_or_default();
+            (sex, Some(rep))
+        }
+        (None, Some(builtin_fp), Some(tr)) => {
+            let mut fp_cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
+            fp_cfg.min_dp = cfg.fp_min_dp;
+            let sex = infer_dna_sex(didx, &nuclear_frags, Some(tr), &site_counts);
+            let rep = authenticate_panel_with_sex(
+                builtin_fp,
+                tr,
+                &site_counts,
+                sex.clone(),
+                &fp_cfg,
+            );
+            let fp_path = PathBuf::from(format!("{}.fingerprint.tsv", cfg.out_prefix.display()));
+            write_fingerprint_tsv(&fp_path, &cfg.sample_name, &rep)?;
+            let sites_path = PathBuf::from(format!("{}.fp_sites.tsv.gz", cfg.out_prefix.display()));
+            let _ = write_fp_sites_tsv_gz_for_panel(&sites_path, builtin_fp, tr, &site_counts, 1)?;
             (sex, Some(rep))
         }
         _ => (infer_dna_sex(didx, &nuclear_frags, None, &[]), None),
@@ -1423,16 +1473,12 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
     let cqc_path = PathBuf::from(format!("{}.chromatin_qc.tsv", cfg.out_prefix.display()));
     write_chromatin_qc_tsv(&cqc_path, &qc)?;
     let lqc_path = PathBuf::from(format!("{}.qc.tsv", cfg.out_prefix.display()));
-    write_loris_compat_qc_tsv(
+    write_unified_qc_tsv(
         &lqc_path,
         &qc,
         &sex_qc,
         fingerprint_report.as_ref(),
-        if has_microbial_output {
-            Some(&microbial_report)
-        } else {
-            None
-        },
+        microbial_report_opt.as_ref(),
         cnv_report.as_ref(),
         if cfg.emit_variants {
             Some(&variants)
@@ -1440,6 +1486,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
             None
         },
         asca_report.as_ref(),
+        qc_skipped,
     )?;
 
     Ok(ProfileOutputs {
@@ -1451,11 +1498,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
         circular_rf_pairs,
         sex_qc,
         fingerprint: fingerprint_report,
-        microbial: if has_microbial_output {
-            Some(microbial_report)
-        } else {
-            None
-        },
+        microbial: microbial_report_opt,
         str_report,
         cnv_report,
         variants,
@@ -1598,13 +1641,20 @@ mod tests {
         assert!(PathBuf::from(format!("{}.bedGraph.gz", out_prefix.display())).exists());
         assert!(PathBuf::from(format!("{}.bw", out_prefix.display())).exists());
         assert!(PathBuf::from(format!("{}.chromatin_qc.tsv", out_prefix.display())).exists());
-        assert!(PathBuf::from(format!("{}.qc.tsv", out_prefix.display())).exists());
+        let qc_path = PathBuf::from(format!("{}.qc.tsv", out_prefix.display()));
+        assert!(qc_path.exists());
+        let qc_txt = std::fs::read_to_string(&qc_path).unwrap();
+        let qc_lines: Vec<&str> = qc_txt.lines().collect();
+        assert_eq!(qc_lines.len(), 2, "unified .qc.tsv must be 2-line horizontal TSV");
+        assert!(qc_lines[0].starts_with(
+            "Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status\t"
+        ));
     }
 
     #[test]
-    fn test_end_to_end_phase2_spikein_auth_vector_and_cohort_merge() {
-        use crate::ann::{build_lann_from_files, BuildDbConfig};
-        use crate::fingerprint::{run_cohort_merge, FingerprintStatus};
+    fn test_end_to_end_phase2_spikein_auth_vector_and_cohort_qc() {
+        use crate::ann::{build_gann_from_files, drongo_build_gann_config, BuildGannConfig};
+        use crate::fingerprint::{run_cohort_qc, CohortQcConfig, FingerprintStatus};
         use crate::microbial::BUILTIN_VECTOR_CASSETTES;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1688,13 +1738,13 @@ mod tests {
             writeln!(fm, "ACH-A673,A673,PT-2,Bone").unwrap();
             writeln!(fm, "ACH-HEK,HEK293T,PT-3,Kidney").unwrap();
         }
-        let bcfg = BuildDbConfig {
+        let bcfg = BuildGannConfig {
             fp_snps_path: Some(fp_snps_tsv),
             cell_lines_gt_path: Some(gt_tsv),
             cell_lines_meta_path: Some(meta_csv),
-            ..BuildDbConfig::default()
+            ..drongo_build_gann_config()
         };
-        build_lann_from_files(&lann_path, &bcfg).unwrap();
+        build_gann_from_files(&lann_path, &bcfg).unwrap();
 
         // Synthesize CUT&RUN reads for TC32:
         // - 8 unique fragments spanning each of the 40 FP SNPs (carrying exact TC32 genotypes!)
@@ -1776,22 +1826,25 @@ mod tests {
         let mic = res_a.microbial.as_ref().expect("microbial report");
         assert!(mic.vector_hits_summary.contains("PuroR_pac"));
 
-        // Run second replicate and verify cross-sample cohort-merge
+        // Run second replicate and verify cross-sample cohort-qc
         let mut cfg_b = ProfileConfig::for_assay(r1_b, Some(r2_b), out_b.clone(), AssayPreset::CutRun);
         cfg_b.ann_db = Some(lann_path);
         cfg_b.min_spikein_reads = 20;
         let _ = run_profile(&didx, &cfg_b).unwrap();
 
         let cohort_out = dir.path().join("cohort");
-        let cstats = run_cohort_merge(&[prof_dir], &cohort_out, 5).unwrap();
+        let ccfg = CohortQcConfig {
+            min_dp: 5,
+            ..CohortQcConfig::default()
+        };
+        let cstats = run_cohort_qc(&[prof_dir], &cohort_out, &ccfg).unwrap();
         assert_eq!(cstats.num_samples, 2);
-        assert_eq!(cstats.same_donor_pairs, 1);
-        assert_eq!(cstats.distinct_pairs, 0);
+        assert_eq!(cstats.num_same_donor_pairs, 1);
     }
 
     #[test]
     fn test_end_to_end_phase3_variants_asca_and_compare() {
-        use crate::ann::{build_lann_from_files, BuildDbConfig};
+        use crate::ann::{build_gann_from_files, drongo_build_gann_config, BuildGannConfig};
         use crate::compare::{run_compare, CompareConfig};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1883,13 +1936,13 @@ mod tests {
             writeln!(fm, "ACH-DONOR,DONOR_LINE,PT-1,Bone").unwrap();
             writeln!(fm, "ACH-OTHER,OTHER_LINE,PT-2,Lung").unwrap();
         }
-        let bcfg = BuildDbConfig {
+        let bcfg = BuildGannConfig {
             fp_snps_path: Some(fp_snps_tsv),
             cell_lines_gt_path: Some(gt_tsv),
             cell_lines_meta_path: Some(meta_csv),
-            ..BuildDbConfig::default()
+            ..drongo_build_gann_config()
         };
-        build_lann_from_files(&lann_path, &bcfg).unwrap();
+        build_gann_from_files(&lann_path, &bcfg).unwrap();
 
         let write_pair_fq = |r1_p: &PathBuf, r2_p: &PathBuf, is_case: bool| {
             let mut f1 = File::create(r1_p).unwrap();
@@ -2036,5 +2089,139 @@ mod tests {
                 "missing compare output {ext}"
             );
         }
+    }
+
+    #[test]
+    fn test_builtin_default_qc_and_no_qc_opt_out() {
+        use crate::fingerprint::parse_qc_tsv;
+        use crate::microbial::BUILTIN_VECTOR_CASSETTES;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("syn.fa");
+        let didx_path = dir.path().join("syn.didx");
+        let r1_path = dir.path().join("r1.fq");
+        let r2_path = dir.path().join("r2.fq");
+
+        // Synthetic 80 kb contig + mapped fragments + unmapped PuroR_pac vector cassette reads
+        let bases = *b"ACGT";
+        let mut st = 0x55AA_33CC_7711_9922u64;
+        let chr1: Vec<u8> = (0..80_000)
+            .map(|_| {
+                st = drongo_index::seq::mix64(st);
+                bases[(st & 3) as usize]
+            })
+            .collect();
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            for chunk in chr1.chunks(80) {
+                f.write_all(chunk).unwrap();
+                writeln!(f).unwrap();
+            }
+        }
+        let icfg = IndexBuildConfig {
+            minimizer_k: 15,
+            minimizer_w: 8,
+            ..IndexBuildConfig::default()
+        };
+        build_didx_from_files(&fa_path, None, None, &didx_path, &icfg).unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+
+        {
+            let mut f1 = File::create(&r1_path).unwrap();
+            let mut f2 = File::create(&r2_path).unwrap();
+            let q75 = "I".repeat(75);
+            let mut rid = 0usize;
+            let mut emit = |frag: &[u8]| {
+                rid += 1;
+                let s1 = &frag[..75];
+                let s2 = revcomp(&frag[frag.len() - 75..]);
+                writeln!(f1, "@r{rid}/1\n{}\n+\n{q75}", std::str::from_utf8(s1).unwrap()).unwrap();
+                writeln!(f2, "@r{rid}/2\n{}\n+\n{q75}", std::str::from_utf8(&s2).unwrap()).unwrap();
+            };
+            for i in 0..40usize {
+                let s = 5_000 + i * 500;
+                emit(&chr1[s..s + 140]);
+            }
+            let puro = BUILTIN_VECTOR_CASSETTES[0].2;
+            for i in 0..12usize {
+                let s = i * 15;
+                emit(&puro[s..s + 120]);
+            }
+        }
+
+        // 1. Default run (no `-d`, `enable_builtin_qc = true`): runs built-in DepMap + microbial/vector QC
+        let out_a = dir.path().join("builtin_a");
+        let out_b = dir.path().join("builtin_b");
+        let mut cfg_a =
+            ProfileConfig::for_assay(r1_path.clone(), Some(r2_path.clone()), out_a.clone(), AssayPreset::Atac);
+        cfg_a.sample_name = "SYN".to_owned();
+        let res_a = run_profile(&didx, &cfg_a).unwrap();
+
+        assert!(res_a.fingerprint.is_some());
+        let mic_a = res_a.microbial.as_ref().expect("built-in microbial screen runs by default");
+        assert_eq!(mic_a.mycoplasma_status, "Clean");
+        assert!(
+            mic_a.vector_hits_summary.contains("PuroR_pac"),
+            "expected built-in PuroR_pac hit, got {}",
+            mic_a.vector_hits_summary
+        );
+        for ext in [".fingerprint.tsv", ".fp_sites.tsv.gz", ".microbial.tsv", ".qc.tsv"] {
+            assert!(
+                PathBuf::from(format!("{}{}", out_a.display(), ext)).exists(),
+                "expected built-in QC output {ext}"
+            );
+        }
+        let qc_map = parse_qc_tsv(&PathBuf::from(format!("{}.qc.tsv", out_a.display()))).unwrap();
+        assert_eq!(qc_map.get("Mycoplasma_Status").map(String::as_str), Some("Clean"));
+        assert!(qc_map
+            .get("Vector_Hits")
+            .is_some_and(|v| v.contains("PuroR_pac")));
+        assert_ne!(qc_map.get("FP_Status").map(String::as_str), Some("Skipped"));
+
+        // Re-run in a 1-thread Rayon pool and verify exact byte-for-byte determinism
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.out_prefix = out_b.clone();
+        let pool1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        pool1.install(|| run_profile(&didx, &cfg_b).unwrap());
+        for ext in [
+            ".qc.tsv",
+            ".microbial.tsv",
+            ".fingerprint.tsv",
+            ".fp_sites.tsv.gz",
+            ".fragments.bed.gz",
+        ] {
+            let ba = std::fs::read(format!("{}{}", out_a.display(), ext)).unwrap();
+            let bb = std::fs::read(format!("{}{}", out_b.display(), ext)).unwrap();
+            assert_eq!(ba, bb, "determinism mismatch on {ext}");
+        }
+
+        // 2. `--no-qc` (`enable_builtin_qc = false`, no `-d`): skips DepMap + microbial/vector cleanly
+        let out_noqc = dir.path().join("noqc");
+        let mut cfg_noqc =
+            ProfileConfig::for_assay(r1_path, Some(r2_path), out_noqc.clone(), AssayPreset::Atac);
+        cfg_noqc.sample_name = "SYN".to_owned();
+        cfg_noqc.enable_builtin_qc = false;
+        let res_noqc = run_profile(&didx, &cfg_noqc).unwrap();
+
+        assert!(res_noqc.fingerprint.is_none());
+        assert!(res_noqc.microbial.is_none());
+        for ext in [".fingerprint.tsv", ".fp_sites.tsv.gz", ".microbial.tsv"] {
+            assert!(
+                !PathBuf::from(format!("{}{}", out_noqc.display(), ext)).exists(),
+                "--no-qc should not emit {ext}"
+            );
+        }
+        let noqc_map =
+            parse_qc_tsv(&PathBuf::from(format!("{}.qc.tsv", out_noqc.display()))).unwrap();
+        assert_eq!(noqc_map.get("FP_Status").map(String::as_str), Some("Skipped"));
+        assert_eq!(
+            noqc_map.get("Contam_Status").map(String::as_str),
+            Some("Skipped")
+        );
+        assert_eq!(
+            noqc_map.get("Mycoplasma_Status").map(String::as_str),
+            Some("Skipped")
+        );
     }
 }

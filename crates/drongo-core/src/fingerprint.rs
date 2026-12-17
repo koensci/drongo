@@ -1,29 +1,32 @@
 //! Zero-BAM chromatin cell-line authentication (DepMap/CCLE), 2-line BIC-penalized
 //! cross-contamination mixture deconvolution, truncation-conditioned VerifyBamID `Contam_Alpha` MLE,
 //! Xi/XTR-immune DNA sex dosage (`chrY` MSY X-degenerate + non-PAR `chrX` + `chrX` het-SNP rescue),
-//! Loris-compatible `.fp_sites.tsv.gz`, and cross-assay `cohort-merge` — powered by
-//! [`genomics_qc::fingerprint`] and [`genomics_qc::sex`].
+//! standardized BGZF `.fp_sites.tsv.gz`, and 3-way cross-assay `cohort-qc` — powered by
+//! [`genomics_qc::fingerprint`], [`genomics_qc::cohort`], and [`genomics_qc::sex`].
 
 pub use genomics_core::stats::log_beta_binomial_pmf as ln_betabinom_pmf;
+pub use genomics_qc::cohort::{
+    discover_cohort_samples, parse_qc_tsv, run_cohort_qc, CohortKinshipRow, CohortQcConfig,
+    CohortQcStats, CohortSampleInput, CANONICAL_QC_COLUMNS,
+};
 pub use genomics_qc::fingerprint::{
-    classify_cohort_relationship, classify_compare_identity, compute_cohort_pairwise_kinship,
-    estimate_verifybamid_contam, read_fp_sites_tsv_gz, write_fingerprint_tsv, write_kinship_tsv,
-    AssayProfile, CellLineInfo, CellLineMatch, FingerprintConfig, FingerprintPanel,
-    FingerprintStatus, InMemoryFingerprintPanel, MixtureCall, MmapFpdb, PairwiseKinshipRow,
-    RefFreeContamReport, SampleFingerprintReport, SampleGenotypeVector, SiteCounts,
+    builtin_depmap_panel, classify_cohort_relationship, classify_compare_identity,
+    compute_cohort_pairwise_kinship, estimate_verifybamid_contam, read_fp_sites_tsv_gz,
+    write_fingerprint_tsv, write_kinship_tsv, AssayProfile, CellLineInfo, CellLineMatch,
+    FingerprintConfig, FingerprintPanel, FingerprintStatus, InMemoryFingerprintPanel, MixtureCall,
+    MmapFpdb, OwnedFpPanel, PairwiseKinshipRow, RefFreeContamReport, SampleFingerprintReport,
+    SampleGenotypeVector, SiteCounts,
 };
 pub use genomics_qc::sex::{classify_dna_sex, DnaSexInput, DnaSexQcReport};
 
 use crate::ann::{AnnBinding, CellLineGenotype, MmapAnn};
-use crate::{DrongoError, Result};
+use crate::Result;
 use drongo_align::{CigarOp, ReadAlignment};
 use drongo_index::format::{BIN_FLAG_BLACKLIST, BIN_FLAG_MSY_XDEG, BIN_FLAG_NON_PAR_X};
 use drongo_index::seq::base_to_2bit;
 use drongo_index::MmapDidx;
 use rustc_hash::FxHashMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Zero-copy [`FingerprintPanel`] adapter wrapping a [`MmapAnn`] (`.lann v1` or `.sann v1`).
 #[derive(Copy, Clone)]
@@ -274,6 +277,91 @@ impl TrackedSiteIndex {
 
         let mut sites_by_idx: Vec<TrackedSiteMeta> = Vec::with_capacity(all_sites.len());
         let chroms = didx.chroms();
+        for (cid, meta) in &all_sites {
+            per_chrom[*cid as usize].push(*meta);
+            sites_by_idx.push(*meta);
+            let gp = (chroms[*cid as usize].global_offset as usize) + (meta.pos_0based as usize);
+            let blk = gp >> SITE_BLOCK_SHIFT;
+            block_mask[blk >> 6] |= 1u64 << (blk & 63);
+        }
+        for v in &mut per_chrom {
+            v.sort_unstable_by_key(|m| m.pos_0based);
+        }
+
+        Self {
+            per_chrom,
+            sites_by_idx,
+            block_mask,
+            num_sites: all_sites.len(),
+            num_fp_sites: fp_snps.len(),
+            fp_idx_to_site,
+        }
+    }
+
+    /// Build a [`TrackedSiteIndex`] directly from an in-memory [`OwnedFpPanel`] (such as
+    /// [`builtin_depmap_panel`]'s embedded 180 GRCh38 DepMap/CCLE SNPs) mapped onto `.didx`
+    /// contigs by bare-canonical chromosome name.
+    ///
+    /// Cleanly produces `0` tracked sites on non-human or short synthetic contigs whose names or
+    /// lengths do not cover the panel's coordinates.
+    pub fn build_from_fp_panel(didx: &MmapDidx, panel: &OwnedFpPanel) -> Self {
+        let chroms = didx.chroms();
+        let n_chroms = chroms.len();
+        let mut canon_to_didx: FxHashMap<&str, u32> = FxHashMap::default();
+        for (cid, c) in chroms.iter().enumerate() {
+            if c.is_spikein() {
+                continue;
+            }
+            canon_to_didx
+                .entry(didx.get_str(c.canonical_name))
+                .or_insert(cid as u32);
+        }
+
+        let mut per_chrom: Vec<Vec<TrackedSiteMeta>> = vec![Vec::new(); n_chroms];
+        let mut all_sites: Vec<(u32, TrackedSiteMeta)> = Vec::new();
+        let fp_snps = panel.fp_snps();
+        let mut fp_idx_to_site = vec![None; fp_snps.len()];
+
+        for (fi, fp) in fp_snps.iter().enumerate() {
+            let cn = panel.chrom_canonical_name(fp.chrom_id);
+            let Some(&cid) = canon_to_didx.get(cn) else {
+                continue;
+            };
+            if fp.pos == 0 || fp.pos > chroms[cid as usize].length {
+                continue;
+            }
+            let pos0 = fp.pos - 1;
+            let (ref_b, alt_b) = panel.snp_ref_alt(fi);
+            let r2 = base_to_2bit(ref_b);
+            let a2 = base_to_2bit(alt_b);
+            if r2 >= 4 || a2 >= 4 || r2 == a2 {
+                continue;
+            }
+            let is_x_np = chroms[cid as usize].is_chrx()
+                && drongo_index::metadata::is_grch38_chrx_non_par(pos0, pos0 + 1);
+            let sidx = all_sites.len() as u32;
+            let meta = TrackedSiteMeta {
+                pos_0based: pos0,
+                site_idx: sidx,
+                fp_idx: fi as u32,
+                ref_2b: r2,
+                alt_2b: a2,
+                maf: fp.maf.clamp(0.01, 0.50),
+                is_chrx_non_par: is_x_np,
+            };
+            fp_idx_to_site[fi] = Some(sidx);
+            all_sites.push((cid, meta));
+        }
+
+        let max_gpos: usize = chroms
+            .iter()
+            .map(|c| (c.global_offset as usize).saturating_add(c.length as usize))
+            .max()
+            .unwrap_or(0);
+        let n_blocks = (max_gpos >> SITE_BLOCK_SHIFT) + 2;
+        let mut block_mask = vec![0u64; n_blocks.div_ceil(64)];
+
+        let mut sites_by_idx: Vec<TrackedSiteMeta> = Vec::with_capacity(all_sites.len());
         for (cid, meta) in &all_sites {
             per_chrom[*cid as usize].push(*meta);
             sites_by_idx.push(*meta);
@@ -821,18 +909,18 @@ pub fn authenticate_sample(
     authenticate_sample_with_sex(ann, tracked, site_counts, sex_qc, cfg)
 }
 
-/// Authenticate a sample against a `.lann`/`.sann` cell-line panel using a pre-computed
-/// [`DnaSexQcReport`] via [`genomics_qc::fingerprint::authenticate_sample_with_contam_sites`].
-pub fn authenticate_sample_with_sex(
-    ann: &MmapAnn,
+/// Authenticate a sample against any [`FingerprintPanel`] (`.gann`/`.lann`/`.sann` or
+/// [`builtin_depmap_panel`]) using a pre-computed [`DnaSexQcReport`] via
+/// [`genomics_qc::fingerprint::authenticate_sample_with_contam_sites`].
+pub fn authenticate_panel_with_sex<P: FingerprintPanel>(
+    panel: &P,
     tracked: &TrackedSiteIndex,
     site_counts: &[TrackedSiteCounts],
     sex_qc: DnaSexQcReport,
     cfg: &FingerprintConfig,
 ) -> SampleFingerprintReport {
-    let panel = AnnFingerprintPanel(ann);
     let fp_counts = tracked.project_fp_site_counts(site_counts);
-    // When using a compact FP panel (e.g., Loris 180-SNP `.lann`) on sparse chromatin peaks,
+    // When using a compact FP panel (e.g., 180-SNP `.gann`/`.lann`) on sparse chromatin peaks,
     // broaden VerifyBamID `Contam_Alpha` MLE across all tracked autosomal common-BAF gnomAD SNPs (`dp >= 10`).
     let contam_min_dp = cfg.min_hom_dp.max(10);
     let mut contam_sites: Vec<(f32, SiteCounts)> = Vec::new();
@@ -850,7 +938,7 @@ pub fn authenticate_sample_with_sex(
     }
     let contam_opt = (!contam_sites.is_empty()).then_some(contam_sites.as_slice());
     genomics_qc::fingerprint::authenticate_sample_with_contam_sites(
-        &panel,
+        panel,
         &fp_counts,
         contam_opt,
         cfg,
@@ -858,7 +946,35 @@ pub fn authenticate_sample_with_sex(
     )
 }
 
-/// Emit 100% Loris-compatible `<prefix>.fp_sites.tsv.gz` (`Chrom\tPos\tGT\tVAF\tDP`) via
+/// Authenticate a sample against a `.gann`/`.lann`/`.sann` cell-line panel using a pre-computed
+/// [`DnaSexQcReport`] via [`genomics_qc::fingerprint::authenticate_sample_with_contam_sites`].
+pub fn authenticate_sample_with_sex(
+    ann: &MmapAnn,
+    tracked: &TrackedSiteIndex,
+    site_counts: &[TrackedSiteCounts],
+    sex_qc: DnaSexQcReport,
+    cfg: &FingerprintConfig,
+) -> SampleFingerprintReport {
+    let panel = AnnFingerprintPanel(ann);
+    authenticate_panel_with_sex(&panel, tracked, site_counts, sex_qc, cfg)
+}
+
+/// Emit standardized SAMv1 BGZF `<prefix>.fp_sites.tsv.gz` (`Chrom\tPos\tGT\tVAF\tDP`) for any
+/// [`FingerprintPanel`] (`.gann`/`.lann`/`.sann` or [`builtin_depmap_panel`]).
+pub fn write_fp_sites_tsv_gz_for_panel<P: FingerprintPanel>(
+    path: &Path,
+    panel: &P,
+    tracked: &TrackedSiteIndex,
+    site_counts: &[TrackedSiteCounts],
+    min_dp: u32,
+) -> Result<usize> {
+    let fp_counts = tracked.project_fp_site_counts(site_counts);
+    Ok(genomics_qc::fingerprint::write_fp_sites_tsv_gz(
+        path, panel, &fp_counts, min_dp,
+    )?)
+}
+
+/// Emit standardized SAMv1 BGZF `<prefix>.fp_sites.tsv.gz` (`Chrom\tPos\tGT\tVAF\tDP`) via
 /// [`genomics_qc::fingerprint::write_fp_sites_tsv_gz`].
 pub fn write_fp_sites_tsv_gz(
     path: &Path,
@@ -869,202 +985,7 @@ pub fn write_fp_sites_tsv_gz(
     min_dp: u32,
 ) -> Result<usize> {
     let panel = AnnFingerprintPanel(ann);
-    let fp_counts = tracked.project_fp_site_counts(site_counts);
-    Ok(genomics_qc::fingerprint::write_fp_sites_tsv_gz(
-        path, &panel, &fp_counts, min_dp,
-    )?)
-}
-
-/// Summary stats returned by `run_cohort_merge`.
-#[derive(Clone, Debug)]
-pub struct CohortMergeStats {
-    pub num_samples: usize,
-    pub num_pairs: usize,
-    pub same_donor_pairs: usize,
-    pub distinct_pairs: usize,
-    pub related_or_contam_pairs: usize,
-}
-
-fn read_kv_tsv(path: &Path) -> FxHashMap<String, String> {
-    let mut map = FxHashMap::default();
-    let Ok(f) = File::open(path) else {
-        return map;
-    };
-    let br = BufReader::new(f);
-    for line in br.lines().map_while(std::result::Result::ok) {
-        let s = line.trim();
-        if s.is_empty() {
-            continue;
-        }
-        let s = s.strip_prefix('#').unwrap_or(s);
-        if let Some((k, v)) = s.split_once('\t') {
-            map.insert(k.trim().to_owned(), v.trim().to_owned());
-        }
-    }
-    map
-}
-
-/// Discover Drongo AND Loris profile outputs across one or more directories/prefixes,
-/// compute a unified cross-assay pairwise kinship matrix, and emit `.cohort_kinship.tsv`
-/// + `.cohort_summary.tsv`.
-pub fn run_cohort_merge(
-    inputs: &[PathBuf],
-    out_prefix: &Path,
-    kinship_min_dp: u32,
-) -> Result<CohortMergeStats> {
-    if let Some(parent) = out_prefix.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
-    let mut fp_files: Vec<PathBuf> = Vec::new();
-    for inp in inputs {
-        if inp.is_dir() {
-            let mut entries: Vec<PathBuf> = std::fs::read_dir(inp)
-                .map_err(|e| DrongoError::io_path(inp, e))?
-                .filter_map(|e| e.ok().map(|x| x.path()))
-                .collect();
-            entries.sort();
-            for p in entries {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    if fname.ends_with(".fp_sites.tsv.gz") || fname.ends_with(".fp_sites.tsv") {
-                        fp_files.push(p);
-                    }
-                }
-            }
-        } else if inp.exists() {
-            fp_files.push(inp.clone());
-        } else {
-            let cand_gz = PathBuf::from(format!("{}.fp_sites.tsv.gz", inp.display()));
-            if cand_gz.exists() {
-                fp_files.push(cand_gz);
-            }
-        }
-    }
-    fp_files.sort();
-    fp_files.dedup();
-
-    if fp_files.is_empty() {
-        return Err(DrongoError::InvalidParam(
-            "no *.fp_sites.tsv.gz files found in cohort-merge inputs".into(),
-        ));
-    }
-
-    let mut chrom_intern: FxHashMap<String, u32> = FxHashMap::default();
-    let mut samples: Vec<SampleGenotypeVector> = Vec::with_capacity(fp_files.len());
-    let mut sample_prefixes: Vec<(String, PathBuf, String)> = Vec::with_capacity(fp_files.len());
-
-    for fpath in &fp_files {
-        let fname = fpath
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("SAMPLE");
-        let stem = fname
-            .strip_suffix(".fp_sites.tsv.gz")
-            .or_else(|| fname.strip_suffix(".fp_sites.tsv"))
-            .unwrap_or(fname)
-            .to_owned();
-        let prefix = fpath.parent().unwrap_or_else(|| Path::new(".")).join(&stem);
-        let cqc_path = PathBuf::from(format!("{}.chromatin_qc.tsv", prefix.display()));
-        let assay = if cqc_path.exists() {
-            let kv = read_kv_tsv(&cqc_path);
-            kv.get("Assay")
-                .cloned()
-                .unwrap_or_else(|| "Chromatin".to_owned())
-        } else {
-            "RNA-seq(Loris)".to_owned()
-        };
-        let gv = read_fp_sites_tsv_gz(fpath, &stem, &assay, &mut chrom_intern, kinship_min_dp)?;
-        samples.push(gv);
-        sample_prefixes.push((stem, prefix, assay));
-    }
-
-    let rows = compute_cohort_pairwise_kinship(&samples);
-    let kin_path = PathBuf::from(format!("{}.cohort_kinship.tsv", out_prefix.display()));
-    write_kinship_tsv(&kin_path, &rows)?;
-
-    let sum_path = PathBuf::from(format!("{}.cohort_summary.tsv", out_prefix.display()));
-    {
-        let f = File::create(&sum_path).map_err(|e| DrongoError::io_path(&sum_path, e))?;
-        let mut w = BufWriter::new(f);
-        writeln!(
-            w,
-            "Sample\tAssay\tFP_Sites_Loaded\tInferred_Sex\tFP_Status\tTop_Cell_Line\tTop_LOD\tMixture\tContam_Alpha\tMycoplasma\tSpikeIn"
-        )?;
-        for ((stem, prefix, assay), gv) in sample_prefixes.iter().zip(samples.iter()) {
-            let fp_kv = read_kv_tsv(&PathBuf::from(format!("{}.fingerprint.tsv", prefix.display())));
-            let qc_kv = read_kv_tsv(&PathBuf::from(format!("{}.qc.tsv", prefix.display())));
-            let cqc_kv = read_kv_tsv(&PathBuf::from(format!("{}.chromatin_qc.tsv", prefix.display())));
-
-            let mut top_line = "NA".to_owned();
-            let mut top_lod = "NA".to_owned();
-            if let Ok(ff) = File::open(format!("{}.fingerprint.tsv", prefix.display())) {
-                for l in BufReader::new(ff).lines().map_while(std::result::Result::ok) {
-                    let s = l.trim();
-                    if s.is_empty() || s.starts_with('#') || s.starts_with("Rank\t") {
-                        continue;
-                    }
-                    let cols: Vec<&str> = s.split('\t').collect();
-                    if cols.len() >= 6 {
-                        top_line = format!("{}({})", cols[2], cols[1]);
-                        top_lod = cols[5].to_owned();
-                    }
-                    break;
-                }
-            }
-            let sex = fp_kv
-                .get("Inferred_Sex")
-                .or_else(|| qc_kv.get("Inferred_Sex"))
-                .and_then(|s| s.split_whitespace().next())
-                .unwrap_or("NA");
-            let fp_st = fp_kv
-                .get("Status")
-                .or_else(|| qc_kv.get("Cell_Line_Status"))
-                .map(String::as_str)
-                .unwrap_or("NA");
-            let mix = fp_kv
-                .get("Mixture_Call")
-                .map(String::as_str)
-                .unwrap_or("None");
-            let calpha = fp_kv
-                .get("RefFree_Contam_Alpha")
-                .and_then(|s| s.split_whitespace().next())
-                .unwrap_or("NA");
-            let myco = qc_kv
-                .get("Mycoplasma_Status")
-                .map(String::as_str)
-                .unwrap_or("NA");
-            let spike = cqc_kv
-                .get("SpikeIn_Species")
-                .map(String::as_str)
-                .unwrap_or("None");
-            writeln!(
-                w,
-                "{stem}\t{assay}\t{}\t{sex}\t{fp_st}\t{top_line}\t{top_lod}\t{mix}\t{calpha}\t{myco}\t{spike}",
-                gv.calls.len()
-            )?;
-        }
-        w.flush()?;
-    }
-
-    let same_donor_pairs = rows
-        .iter()
-        .filter(|r| r.relationship == "Same_Donor_or_CellLine")
-        .count();
-    let distinct_pairs = rows.iter().filter(|r| r.relationship == "Distinct").count();
-    let related_or_contam_pairs = rows
-        .iter()
-        .filter(|r| r.relationship == "Related_or_Contaminated")
-        .count();
-
-    Ok(CohortMergeStats {
-        num_samples: samples.len(),
-        num_pairs: rows.len(),
-        same_donor_pairs,
-        distinct_pairs,
-        related_or_contam_pairs,
-    })
+    write_fp_sites_tsv_gz_for_panel(path, &panel, tracked, site_counts, min_dp)
 }
 
 #[cfg(test)]
@@ -1072,6 +993,8 @@ mod tests {
     use super::*;
     use flate2::write::GzEncoder;
     use flate2::Compression;
+    use std::fs::File;
+    use std::io::{BufWriter, Write};
 
     #[test]
     fn test_cohort_kinship_same_donor_and_swap_detection() {
@@ -1241,18 +1164,180 @@ mod tests {
         )
         .unwrap();
         let ann = MmapAnn::open(&sann_path).unwrap();
+        assert_eq!(ann.format(), crate::ann::AnnFormat::SannV1);
         assert_eq!(ann.kind(), crate::ann::AnnDbKind::SannV1);
         let ann_panel = AnnFingerprintPanel(&ann);
+
+        // 3. Legacy Loris .lann v1 + canonical .gann v1 roundtrip parity
+        let lann_path = dir.path().join("panel.lann");
+        let mut lpool = StringPoolBuilder::new();
+        let lc1 = lpool.push("chr1");
+        let lc1_bare = lpool.push("1");
+        let lm1 = lpool.push("ACH-000551");
+        let ln1 = lpool.push("K562");
+        let lp1 = lpool.push("PT-K562");
+        let ll1 = lpool.push("Myeloid");
+        let lm2 = lpool.push("ACH-000999");
+        let ln2 = lpool.push("OTHER");
+        let lp2 = lpool.push("PT-OTHER");
+        let ll2 = lpool.push("Other");
+        let lempty = lpool.push("");
+        let gt_stride = n_snps.div_ceil(4).div_ceil(4) * 4;
+        let mut lgt = vec![0xFFu8; 2 * gt_stride];
+        for (ci, row) in [&gts_k562, &gts_other].iter().enumerate() {
+            for (si, &g) in row.iter().enumerate() {
+                let b_idx = ci * gt_stride + (si >> 2);
+                let sh = (si & 3) * 2;
+                lgt[b_idx] &= !(0x03 << sh);
+                lgt[b_idx] |= (g as u8) << sh;
+            }
+        }
+        let lann_snps: Vec<FpSnpRecord> = (0..n_snps)
+            .map(|i| FpSnpRecord::new(0, (i as u32 + 1) * 10_000, 0.45, 0, 2, 0))
+            .collect();
+        crate::ann::write_lann(
+            &lann_path,
+            &crate::ann::LannBuffers {
+                flags: 0,
+                gt_stride_bytes: gt_stride as u32,
+                string_pool: lpool.as_bytes().to_vec(),
+                chroms: vec![crate::ann::LannChromRecord {
+                    name: lc1,
+                    canonical_name: lc1_bare,
+                    gnomad_offset: 0,
+                    gnomad_count: 0,
+                    redi_offset: 0,
+                    redi_count: 0,
+                    hotspot_offset: 0,
+                    hotspot_count: 0,
+                    fp_offset: 0,
+                    fp_count: n_snps as u32,
+                    mask_offset: 0,
+                    mask_count: 0,
+                    flank_offset: 0,
+                    flank_count: 0,
+                }],
+                fp_snps: lann_snps.clone(),
+                cell_lines: vec![
+                    CellLineRecord::new_lann(lm1, ln1, lp1, ll1, lempty, 0, 0),
+                    CellLineRecord::new_lann(lm2, ln2, lp2, ll2, lempty, gt_stride as u32, 0),
+                ],
+                cell_line_genotypes: lgt.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ann_lann = MmapAnn::open(&lann_path).unwrap();
+        assert_eq!(ann_lann.format(), crate::ann::AnnFormat::LannV1);
+        let lann_panel = AnnFingerprintPanel(&ann_lann);
+
+        let gann_path = dir.path().join("panel.gann");
+        crate::ann::write_gann(
+            &gann_path,
+            &crate::ann::GannBuffers {
+                flags: 0,
+                gt_stride_bytes: gt_stride as u32,
+                string_pool: lpool.into_bytes(),
+                chroms: vec![crate::ann::GannChromRecord {
+                    name: lc1,
+                    canonical_name: lc1_bare,
+                    gnomad_offset: 0,
+                    gnomad_count: 0,
+                    redi_offset: 0,
+                    redi_count: 0,
+                    hotspot_offset: 0,
+                    hotspot_count: 0,
+                    pon_offset: 0,
+                    pon_count: 0,
+                    fp_offset: 0,
+                    fp_count: n_snps as u32,
+                    mask_offset: 0,
+                    mask_count: 0,
+                    flank_offset: 0,
+                    flank_count: 0,
+                }],
+                fp_snps: lann_snps,
+                cell_lines: vec![
+                    CellLineRecord::new_lann(lm1, ln1, lp1, ll1, lempty, 0, 0),
+                    CellLineRecord::new_lann(lm2, ln2, lp2, ll2, lempty, gt_stride as u32, 0),
+                ],
+                cell_line_genotypes: lgt,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ann_gann = MmapAnn::open(&gann_path).unwrap();
+        assert_eq!(ann_gann.format(), crate::ann::AnnFormat::GannV1);
+        let gann_panel = AnnFingerprintPanel(&ann_gann);
 
         let cfg = FingerprintConfig::for_profile(AssayProfile::Chromatin);
         let rep_fpdb = genomics_qc::fingerprint::authenticate_sample(&fpdb, &counts, &cfg, None);
         let rep_sann =
             genomics_qc::fingerprint::authenticate_sample(&ann_panel, &counts, &cfg, None);
+        let rep_lann =
+            genomics_qc::fingerprint::authenticate_sample(&lann_panel, &counts, &cfg, None);
+        let rep_gann =
+            genomics_qc::fingerprint::authenticate_sample(&gann_panel, &counts, &cfg, None);
 
-        assert_eq!(rep_fpdb.status, FingerprintStatus::ConfirmedMatch);
-        assert_eq!(rep_sann.status, FingerprintStatus::ConfirmedMatch);
-        assert_eq!(rep_fpdb.top_matches[0].name, "K562");
-        assert_eq!(rep_sann.top_matches[0].name, "K562");
-        assert!((rep_fpdb.top_matches[0].lod_score - rep_sann.top_matches[0].lod_score).abs() < 1e-9);
+        for rep in [&rep_fpdb, &rep_sann, &rep_lann, &rep_gann] {
+            assert_eq!(rep.status, FingerprintStatus::ConfirmedMatch);
+            assert_eq!(rep.top_matches[0].name, "K562");
+            assert!((rep_fpdb.top_matches[0].lod_score - rep.top_matches[0].lod_score).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn test_cohort_qc_parses_horizontal_and_legacy_qc_tsv() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_fp = |path: &Path| {
+            let f = File::create(path).unwrap();
+            let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+            writeln!(w, "Chrom\tPos\tGT\tVAF\tDP").unwrap();
+            for i in 0..30usize {
+                let g = (i % 3) as u8;
+                let vaf = match g {
+                    0 => 0.0,
+                    1 => 0.5,
+                    _ => 1.0,
+                };
+                writeln!(w, "1\t{}\t{g}\t{vaf:.4}\t20", 10_000 + i * 1000).unwrap();
+            }
+            w.flush().unwrap();
+        };
+
+        // 1. Unified 2-line horizontal .qc.tsv (Drongo/Loris/Spurfowl v0.1.2+)
+        write_fp(&dir.path().join("S_HORIZ.fp_sites.tsv.gz"));
+        std::fs::write(
+            dir.path().join("S_HORIZ.qc.tsv"),
+            "Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status\tAssay\n\
+             S_HORIZ\t100000\t95.00\t5.00\tXX\t0.0020\tClean\tConfirmed_Match\tK562(ACH-000551)\tClean\tWES\n",
+        )
+        .unwrap();
+
+        // 2. Legacy 2-column vertical Metric\tValue .qc.tsv
+        write_fp(&dir.path().join("S_LEGACY.fp_sites.tsv.gz"));
+        std::fs::write(
+            dir.path().join("S_LEGACY.qc.tsv"),
+            "Metric\tValue\nInferred_Sex\tXX\nFP_Status\tConfirmed_Match\nMycoplasma_Status\tClean\nResolved_Strand\tRF\n",
+        )
+        .unwrap();
+
+        let out = dir.path().join("cohort");
+        let cfg = CohortQcConfig {
+            min_dp: 5,
+            ..CohortQcConfig::default()
+        };
+        let stats = run_cohort_qc(&[dir.path().to_path_buf()], &out, &cfg).unwrap();
+        assert_eq!(stats.num_samples, 2);
+        assert_eq!(stats.num_same_donor_pairs, 1);
+
+        let cohort_qc = std::fs::read_to_string(format!("{}.cohort_qc.tsv", out.display())).unwrap();
+        assert!(cohort_qc.starts_with(
+            "Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status"
+        ));
+        assert!(cohort_qc.contains("S_HORIZ\t100000\t95.00\t5.00\tXX\t0.0020\tClean\tConfirmed_Match\tK562(ACH-000551)\tClean"));
+        assert!(cohort_qc.contains("S_LEGACY\tNA\tNA\tNA\tXX\tNA\tNA\tConfirmed_Match\t.\tClean"));
+        assert!(std::path::PathBuf::from(format!("{}.cohort_kinship.tsv", out.display())).exists());
+        assert!(std::path::PathBuf::from(format!("{}.cohort_swaps.tsv", out.display())).exists());
     }
 }

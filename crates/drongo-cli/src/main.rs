@@ -6,9 +6,9 @@
 use clap::{Parser, Subcommand};
 use drongo_align::{AssayPreset, Tn5ShiftMode, UmiMode, WalksPolicy};
 use drongo_core::{
-    bind_ann_to_didx, build_lann_from_files, run_cohort_merge, run_compare, run_profile,
-    run_str_merge, BuildDbConfig, CompareConfig, DrongoError, MmapAnn, ProfileConfig, SignalMode,
-    TrackNormMode,
+    bind_ann_to_didx, build_gann_from_files, drongo_build_gann_config, run_cohort_qc, run_compare,
+    run_profile, run_str_merge, BuildGannConfig, CohortQcConfig, CompareConfig, DrongoError,
+    MmapAnn, ProfileConfig, SignalMode, TrackNormMode,
 };
 use drongo_index::{build_didx_from_files, IndexBuildConfig, MmapDidx};
 use std::path::PathBuf;
@@ -145,9 +145,12 @@ enum Commands {
         /// Minimum unique spike-in fragments required to apply spike-in track scaling (default `500`).
         #[arg(long = "min-spikein-reads", default_value_t = 500)]
         min_spikein_reads: u64,
-        /// Optional Loris `.lann` or Spurfowl `.sann` annotation DB (enables DepMap cell-line auth, microbial/viral/k-mer spike-in QC, and Loris-compatible `.fp_sites.tsv.gz`).
-        #[arg(long = "db")]
+        /// Optional `.gann` (or legacy `.lann`/`.sann`) annotation DB overriding the built-in QC panel (adds full gnomAD common-BAF sites, spike-ins, mouse PDX, and full microbial/viral panels).
+        #[arg(short = 'd', long = "db")]
         db: Option<PathBuf>,
+        /// Disable built-in zero-setup DepMap cell-line auth + Mycoplasma/viral/17-cassette vector QC when `-d`/`--db` is omitted.
+        #[arg(long = "no-qc", default_value_t = false)]
+        no_qc: bool,
         /// Minimum depth at a fingerprint SNP for DepMap authentication (default `3`; auto-relaxes to `1` on shallow CUT&RUN).
         #[arg(long = "fp-min-dp", default_value_t = 3)]
         fp_min_dp: u32,
@@ -180,9 +183,9 @@ enum Commands {
         no_pairs: bool,
     },
 
-    /// Build a Loris-compatible `.lann v1` annotation database (gnomAD + DepMap genotypes + microbial/spike-in/vector k-mers).
+    /// Build a canonical `.gann v1` (`GENANN01`) annotation database (gnomAD + DepMap genotypes + microbial/spike-in/vector k-mers) shared across Drongo, Loris, and Spurfowl.
     BuildDb {
-        /// Output `.lann` path.
+        /// Output `.gann` path.
         #[arg(short = 'o', long = "out")]
         out: PathBuf,
         /// Optional human reference FASTA for human k-mer subtraction (automatically skips chrEBV).
@@ -194,12 +197,12 @@ enum Commands {
         /// Optional fingerprint SNP coordinates TSV (`Chrom Pos Ref Alt [MAF]`).
         #[arg(long = "fp-snps")]
         fp_snps: Option<PathBuf>,
-        /// Optional DepMap/CCLE cell-line genotype matrix TSV (`Chrom Pos Ref Alt Model1 Model2 ...`).
-        #[arg(long = "cell-lines")]
-        cell_lines: Option<PathBuf>,
+        /// Optional DepMap/CCLE cell-line genotype matrix VCF/TSV/CSV (`Chrom Pos Ref Alt Model1 Model2 ...`).
+        #[arg(long = "cell-lines-gt")]
+        cell_lines_gt: Option<PathBuf>,
         /// Optional DepMap `Model.csv` / TSV metadata (`ModelID`, `CellLineName`, `PatientID`, `OncotreeLineage`).
-        #[arg(long = "model-meta")]
-        model_meta: Option<PathBuf>,
+        #[arg(long = "cell-lines-meta")]
+        cell_lines_meta: Option<PathBuf>,
         /// Optional microbial / viral / spike-in / vector TSV manifest (`Name Category Accession FastaPath`).
         #[arg(long = "microbial-manifest")]
         microbial_manifest: Option<PathBuf>,
@@ -207,18 +210,21 @@ enum Commands {
         #[arg(long = "microbial-k", default_value_t = 25)]
         microbial_k: u8,
         /// Microbial k-mer stride shift (`0=100%, 2=25%, 3=12.5%`; default `2`).
-        #[arg(long = "microbial-stride", default_value_t = 2)]
-        microbial_stride: u8,
+        #[arg(long = "microbial-stride-shift", default_value_t = 2)]
+        microbial_stride_shift: u8,
     },
 
-    /// Inspect a `.lann v1` or `.sann v1` annotation DB and optionally verify REF-base binding against a `.didx` index.
+    /// Inspect a `.gann v1` (or legacy `.lann`/`.sann`) annotation DB and optionally verify CRC32 integrity or REF-base binding against a `.didx` index.
     InspectDb {
-        /// Path to `.lann` or `.sann` annotation DB.
-        #[arg(long = "db")]
+        /// Path to `.gann`, `.lann`, or `.sann` annotation DB.
+        #[arg(short = 'd', long = "db")]
         db: PathBuf,
         /// Optional `.didx` index for chromosome binding and REF-base verification.
         #[arg(short = 'x', long = "index")]
         index: Option<PathBuf>,
+        /// Verify full per-section CRC32 checksums in parallel.
+        #[arg(long = "verify-crc", default_value_t = false)]
+        verify_crc: bool,
     },
 
     /// Pool spanning-read STR histograms across multiple `.str.tsv` libraries (e.g. IgG + HA + ATAC) and re-call diploid/mixture genotypes.
@@ -240,17 +246,20 @@ enum Commands {
         str_db: Option<PathBuf>,
     },
 
-    /// Merge Drongo chromatin profiles AND Loris RNA-seq profiles into a unified cross-assay donor kinship matrix and cohort summary.
-    CohortMerge {
-        /// Input directories or `.fp_sites.tsv.gz` files / prefixes (supports mixing Drongo ATAC/CUT&RUN/ChIP and Loris RNA-seq!).
-        #[arg(long = "inputs", num_args = 1.., required = true)]
+    /// Merge Drongo, Loris, Spurfowl, and Langur profiles into a unified cross-assay donor kinship matrix and cohort summary.
+    CohortQc {
+        /// Input directories, manifests, or `.fp_sites.tsv.gz` / `.qc.tsv` files / prefixes (supports mixing Drongo, Loris, Spurfowl, and Langur!).
+        #[arg(short = 'i', long = "inputs", num_args = 1.., required = true)]
         inputs: Vec<PathBuf>,
-        /// Output prefix (writes `.cohort_kinship.tsv` and `.cohort_summary.tsv`).
+        /// Output prefix (writes `.cohort_qc.tsv`, `.cohort_kinship.tsv`, and `.cohort_swaps.tsv`).
         #[arg(short = 'o', long = "out")]
         out: PathBuf,
-        /// Minimum depth at a shared fingerprint SNP for pairwise kinship (default `5`; use `1`–`3` for ultra-shallow CUT&RUN IgG).
-        #[arg(long = "kinship-min-dp", default_value_t = 5)]
+        /// Minimum depth at a shared fingerprint SNP for pairwise kinship (default `10`; use `1`–`3` for ultra-shallow CUT&RUN IgG).
+        #[arg(long = "kinship-min-dp", default_value_t = 10)]
         kinship_min_dp: u32,
+        /// Minimum shared fingerprint SNPs required to classify a sample pair (default `15`).
+        #[arg(long = "min-shared-sites", default_value_t = 15)]
+        min_shared_sites: usize,
     },
 
     /// Paired Case-vs-Control chromatin comparison (same-donor check, differential variants/CNV/ASCA, and spike-in/CPM signal shift).
@@ -413,6 +422,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             spikein_species,
             min_spikein_reads,
             db,
+            no_qc,
             fp_min_dp,
             no_str,
             no_cnv,
@@ -493,6 +503,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             cfg.spikein_species = spikein_species;
             cfg.min_spikein_reads = min_spikein_reads;
             cfg.ann_db = db;
+            cfg.enable_builtin_qc = !no_qc;
             cfg.fp_min_dp = fp_min_dp;
             cfg.emit_str = !no_str;
             cfg.emit_cnv = !no_cnv;
@@ -586,27 +597,27 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             fasta,
             gnomad,
             fp_snps,
-            cell_lines,
-            model_meta,
+            cell_lines_gt,
+            cell_lines_meta,
             microbial_manifest,
             microbial_k,
-            microbial_stride,
+            microbial_stride_shift,
         } => {
             let t0 = Instant::now();
-            let cfg = BuildDbConfig {
+            let cfg = BuildGannConfig {
                 fasta_path: fasta,
                 gnomad_path: gnomad,
                 fp_snps_path: fp_snps,
-                cell_lines_gt_path: cell_lines,
-                cell_lines_meta_path: model_meta,
+                cell_lines_gt_path: cell_lines_gt,
+                cell_lines_meta_path: cell_lines_meta,
                 microbial_manifest_path: microbial_manifest,
                 microbial_k,
-                microbial_stride_shift: microbial_stride,
-                ..BuildDbConfig::default()
+                microbial_stride_shift,
+                ..drongo_build_gann_config()
             };
-            let stats = build_lann_from_files(&out, &cfg)?;
+            let stats = build_gann_from_files(&out, &cfg)?;
             println!(
-                "Built .lann v1 in {:.2}s: {} ({:.2} MB) | chroms={} gnomad={} fp_snps={} cell_lines={} taxa={} kmers={} (human_sub={})",
+                "Built .gann v1 in {:.2}s: {} ({:.2} MB) | chroms={} gnomad={} fp_snps={} cell_lines={} taxa={} kmers={} (human_sub={})",
                 t0.elapsed().as_secs_f64(),
                 out.display(),
                 (stats.file_size_bytes as f64) / (1024.0 * 1024.0),
@@ -616,16 +627,23 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                 stats.num_cell_lines,
                 stats.num_microbial_taxa,
                 stats.num_microbial_kmers,
-                stats.num_microbial_subtracted_human,
+                stats.num_microbial_kmers_subtracted_human,
             );
             Ok(())
         }
 
-        Commands::InspectDb { db, index } => {
+        Commands::InspectDb {
+            db,
+            index,
+            verify_crc,
+        } => {
             let ann = MmapAnn::open(&db)?;
+            if verify_crc {
+                ann.verify_section_crcs()?;
+            }
             println!(
-                "Annotation DB {:?} ({:.2} MB) | chroms={} gnomad={} fp_snps={} cell_lines={} taxa={} kmers={} (k={}, stride_shift={})",
-                ann.kind(),
+                "Annotation DB [{}] ({:.2} MB) | chroms={} gnomad={} fp_snps={} cell_lines={} taxa={} kmers={} (k={}, stride_shift={})",
+                ann.format().as_str(),
                 (ann.file_size_bytes() as f64) / (1024.0 * 1024.0),
                 ann.chrom_names().len(),
                 ann.gnomad_snps().len(),
@@ -689,21 +707,28 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             Ok(())
         }
 
-        Commands::CohortMerge {
+        Commands::CohortQc {
             inputs,
             out,
             kinship_min_dp,
+            min_shared_sites,
         } => {
-            let stats = run_cohort_merge(&inputs, &out, kinship_min_dp)?;
+            let cfg = CohortQcConfig {
+                min_dp: kinship_min_dp,
+                min_shared_sites,
+                ..CohortQcConfig::default()
+            };
+            let stats = run_cohort_qc(&inputs, &out, &cfg)?;
             println!(
-                "Merged {} samples ({} pairs, min_dp={}) -> {}.cohort_{{kinship,summary}}.tsv | same_donor={} related_or_contam={} distinct={}",
+                "Cohort QC: {} samples ({} fp, {} pairs, min_dp={}, min_shared={}) -> {}.cohort_{{qc,kinship,swaps}}.tsv | same_donor={} flagged_swaps={}",
                 stats.num_samples,
-                stats.num_pairs,
+                stats.num_fp_samples,
+                stats.num_pairs_tested,
                 kinship_min_dp,
+                min_shared_sites,
                 out.display(),
-                stats.same_donor_pairs,
-                stats.related_or_contam_pairs,
-                stats.distinct_pairs,
+                stats.num_same_donor_pairs,
+                stats.num_flagged_swaps,
             );
             Ok(())
         }
@@ -753,6 +778,72 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_harmonized_cli_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "drongo",
+            "-t",
+            "8",
+            "build-db",
+            "-o",
+            "out.gann",
+            "--cell-lines-gt",
+            "gt.tsv",
+            "--cell-lines-meta",
+            "meta.csv",
+            "--microbial-stride-shift",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(cli.threads, Some(8));
+        match cli.command {
+            Commands::BuildDb {
+                cell_lines_gt,
+                cell_lines_meta,
+                microbial_stride_shift,
+                ..
+            } => {
+                assert_eq!(cell_lines_gt, Some(PathBuf::from("gt.tsv")));
+                assert_eq!(cell_lines_meta, Some(PathBuf::from("meta.csv")));
+                assert_eq!(microbial_stride_shift, 2);
+            }
+            _ => panic!("expected BuildDb"),
+        }
+
+        let cli2 = Cli::try_parse_from([
+            "drongo",
+            "cohort-qc",
+            "-i",
+            "dir_a",
+            "dir_b",
+            "-o",
+            "cohort",
+            "--kinship-min-dp",
+            "10",
+            "--min-shared-sites",
+            "15",
+        ])
+        .unwrap();
+        match cli2.command {
+            Commands::CohortQc {
+                inputs,
+                kinship_min_dp,
+                min_shared_sites,
+                ..
+            } => {
+                assert_eq!(inputs.len(), 2);
+                assert_eq!(kinship_min_dp, 10);
+                assert_eq!(min_shared_sites, 15);
+            }
+            _ => panic!("expected CohortQc"),
         }
     }
 }

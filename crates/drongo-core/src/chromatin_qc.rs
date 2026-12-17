@@ -1,6 +1,6 @@
 //! Lightweight internal enriched-window pass (`< 0.3 s` on in-memory nuclear fragments),
 //! ENCODE TSS enrichment on 5' Tn5 cut sites, insert-size nucleosome periodicity QC,
-//! external `--peaks <bed>` loader, `.chromatin_qc.tsv`, and Loris-compatible `.qc.tsv`.
+//! external `--peaks <bed>` loader, `.chromatin_qc.tsv`, and unified 2-line horizontal `.qc.tsv`.
 
 use crate::{DrongoError, Result};
 use drongo_align::{AssayPreset, LibraryComplexity, Tn5ShiftMode, UniqueFragment};
@@ -634,11 +634,13 @@ pub fn write_chromatin_qc_tsv(path: &Path, qc: &ChromatinQcReport) -> Result<()>
     Ok(())
 }
 
-/// Write Loris-compatible `<prefix>.qc.tsv` matching every exact substring contract of
-/// `loris-cli/src/main.rs:parse_qc_tsv_to_summary` so `loris cohort-merge` can merge Drongo
-/// samples alongside Loris RNA-seq samples unmodified!
+/// Write the unified 2-line horizontal `<prefix>.qc.tsv` (header row + 1 data row) shared
+/// across Drongo, Loris, and Spurfowl, with the 10 standardized leading columns:
+/// `Sample`, `Total_Fragments`, `Mapped_Pct`, `Duplicate_Pct`, `Inferred_Sex`, `Contam_Alpha`,
+/// `Contam_Status`, `FP_Status`, `FP_TopMatch`, `Mycoplasma_Status`, followed by Drongo
+/// chromatin/Hi-C metrics. Omits wall-clock `Elapsed_Secs` so `.qc.tsv` is 100% SHA-256 deterministic.
 #[allow(clippy::too_many_arguments)]
-pub fn write_loris_compat_qc_tsv(
+pub fn write_unified_qc_tsv(
     path: &Path,
     qc: &ChromatinQcReport,
     sex: &crate::fingerprint::DnaSexQcReport,
@@ -647,6 +649,7 @@ pub fn write_loris_compat_qc_tsv(
     cnv: Option<&crate::cnv::CnvReport>,
     variants: Option<&[crate::variants::VariantCall]>,
     asca: Option<&crate::asca::AscaReport>,
+    qc_skipped: bool,
 ) -> Result<()> {
     let f = File::create(path).map_err(|e| DrongoError::io_path(path, e))?;
     let mut w = BufWriter::new(f);
@@ -655,12 +658,15 @@ pub fn write_loris_compat_qc_tsv(
     } else {
         0.0
     };
-    let pass_pct = if qc.total_read_pairs > 0 {
-        100.0 * (qc.complexity.distinct_fragments as f64) / (qc.total_read_pairs as f64)
+    let dup_pct = if qc.complexity.total_fragments > 0 {
+        100.0 * (qc.complexity.duplicate_fragments as f64) / (qc.complexity.total_fragments as f64)
     } else {
         0.0
     };
-    let fp_status = fp.map(|r| r.status.as_str()).unwrap_or("NoDB");
+    let fp_status = fp
+        .map(|r| r.status.as_str())
+        .unwrap_or(if qc_skipped { "Skipped" } else { "NoDB" });
+    let fp_sites_covered = fp.map(|r| r.sites_covered).unwrap_or(0);
     let fp_top_match = fp
         .and_then(|r| r.top_matches.first())
         .map(|m| format!("{}({})", m.name, m.model_id))
@@ -683,13 +689,15 @@ pub fn write_loris_compat_qc_tsv(
     let contam_alpha = fp
         .map(|r| format!("{:.4}", r.ref_free_contam.estimated_alpha))
         .unwrap_or_else(|| "NA".to_owned());
-    let myco_status = mic.map(|m| m.mycoplasma_status).unwrap_or("NA");
+    let contam_status = fp
+        .map(|r| r.ref_free_contam.status)
+        .unwrap_or(if qc_skipped { "Skipped" } else { "NA" });
+    let myco_status = mic
+        .map(|m| m.mycoplasma_status)
+        .unwrap_or(if qc_skipped { "Skipped" } else { "NA" });
     let myco_rpm = mic
         .map(|m| format!("{:.2}", m.mycoplasma_rpm))
         .unwrap_or_else(|| "NA".to_owned());
-    let top_myco = mic
-        .map(|m| m.top_mycoplasma_species.as_str())
-        .unwrap_or("NA");
     let viral_hits = mic.map(|m| m.viral_hits_summary.as_str()).unwrap_or("NA");
     let xsp_hits = mic
         .map(|m| m.cross_species_hits_summary.as_str())
@@ -706,83 +714,63 @@ pub fn write_loris_compat_qc_tsv(
         ),
         None => (0, 0, 0),
     };
-    let (asca_p0, asca_rho, asca_tested, asca_sig) = match asca {
-        Some(a) => (a.null_alt_frac, a.estimated_rho, a.total_tested, a.significant_snps),
-        None => (0.5, 0.0, 0, 0),
+    let (asca_tested, asca_sig) = match asca {
+        Some(a) => (a.total_tested, a.significant_snps),
+        None => (0, 0),
     };
-    let (cnv_mode, alt_arms, tot_arms, focal_amps, top_amp) = match cnv {
+    let (cnv_mode, alt_arms, focal_amps) = match cnv {
         Some(c) => (
             if c.offpeak_mode { "OffPeak_DNA" } else { "WGS_DNA" },
             c.altered_arm_count(),
-            c.arms.len(),
             c.focal_amplicon_count(),
-            c.top_amplicon_label(),
         ),
-        None => ("NA", 0, 0, 0, "None".to_owned()),
+        None => ("NA", 0, 0),
     };
 
     writeln!(
         w,
-        "Metric\tValue\n\
-         Sample_Name\t{}\n\
-         Assay\t{}\n\
-         Total_Reads\t{}\n\
-         Mapped_Reads\t{} ({:.2}%)\n\
-         Variant_Pass_Reads\t{} ({:.2}%)\n\
-         Resolved_Strand\tU\n\
-         Mean_Frag_Len\t{:.1}\n\
-         Emitted_Variants\t{} (PASS_SNVs={} PASS_Indels={})\n\
-         PASS_Fusions\t0 (top=None)\n\
-         ASE_Null_P0_Rho\t{:.4} / {:.4} (het_SNPs={} sig_genes={})\n\
-         Cis_Splice_Tests\t0 (sig_ASTS=0)\n\
-         CNV_Baseline_Mode\t{} (altered_arms={}/{} focal_amplicons={})\n\
-         Top_Amplicon\t{}\n\
-         Inferred_Sex\t{}\n\
-         FP_Status\t{}\n\
-         FP_Top_Match\t{}\n\
-         FP_Top_LOD\t{}\n\
-         FP_Mixture\t{}\n\
-         RefFree_Contam_Alpha\t{}\n\
-         Mycoplasma_Status\t{}\n\
-         Mycoplasma_RPM\t{}\n\
-         Top_Mycoplasma_Species\t{}\n\
-         Viral_Hits\t{}\n\
-         Cross_Species_Hits\t{}\n\
-         Vector_Hits\t{}\n\
-         Elapsed_Secs\t{:.2}",
+        "Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status\tAssay\tUnique_Fragments\tTSS_Enrichment\tFRiP\tNRF\tPBC1\tPBC2\tInsert_Mean\tInsert_Median\tChrM_Pct\tFP_Sites_Covered\tFP_Top_LOD\tFP_Mixture\tMycoplasma_RPM\tViral_Hits\tCross_Species_Hits\tVector_Hits\tSpikeIn_Species\tSpikeIn_Unique_Reads\tEmitted_Variants\tPASS_SNVs\tPASS_Indels\tASCA_Tested\tASCA_Sig\tCNV_Baseline_Mode\tCNV_Altered_Arms\tCNV_Focal_Amplicons"
+    )?;
+    writeln!(
+        w,
+        "{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.4}\t{:.4}\t{:.4}\t{:.2}\t{:.1}\t{}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         qc.sample_name,
-        qc.assay.as_str(),
         qc.total_read_pairs,
-        qc.mapped_pairs,
         mapped_pct,
+        dup_pct,
+        sex.inferred_sex,
+        contam_alpha,
+        contam_status,
+        fp_status,
+        fp_top_match,
+        myco_status,
+        qc.assay.as_str(),
         qc.complexity.distinct_fragments,
-        pass_pct,
+        qc.tss_enrichment,
+        qc.internal_window_frip,
+        qc.complexity.nrf,
+        qc.complexity.pbc1,
+        qc.complexity.pbc2,
         qc.insert_qc.mean_bp,
+        qc.insert_qc.median_bp,
+        qc.chrm_pct,
+        fp_sites_covered,
+        fp_top_lod,
+        fp_mixture,
+        myco_rpm,
+        viral_hits,
+        xsp_hits,
+        vector_hits,
+        qc.spikein_species,
+        qc.spikein_unique_reads,
         emitted_vars,
         pass_snvs,
         pass_indels,
-        asca_p0,
-        asca_rho,
         asca_tested,
         asca_sig,
         cnv_mode,
         alt_arms,
-        tot_arms,
         focal_amps,
-        top_amp,
-        sex.inferred_sex,
-        fp_status,
-        fp_top_match,
-        fp_top_lod,
-        fp_mixture,
-        contam_alpha,
-        myco_status,
-        myco_rpm,
-        top_myco,
-        viral_hits,
-        xsp_hits,
-        vector_hits,
-        qc.elapsed_secs,
     )?;
     w.flush()?;
     Ok(())

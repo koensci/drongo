@@ -680,7 +680,7 @@ pub fn write_asca_tsv_gz(out_prefix: &Path, report: &AscaReport) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ann::{build_lann_from_files, BuildDbConfig, MmapAnn};
+    use crate::ann::{build_gann_from_files, drongo_build_gann_config, BuildGannConfig, MmapAnn};
     use drongo_index::seq::{mix64, revcomp};
     use drongo_index::{build_didx_from_files, IndexBuildConfig, MmapDidx};
     use std::io::Write;
@@ -823,11 +823,11 @@ mod tests {
                 writeln!(f, "chr1\t{p1}\t{}\t{}\t0.40", rb as char, ab as char).unwrap();
             }
         }
-        let bcfg = BuildDbConfig {
+        let bcfg = BuildGannConfig {
             fp_snps_path: Some(fp_tsv),
-            ..BuildDbConfig::default()
+            ..drongo_build_gann_config()
         };
-        build_lann_from_files(&lann_path, &bcfg).unwrap();
+        build_gann_from_files(&lann_path, &bcfg).unwrap();
         let ann = MmapAnn::open(&lann_path).unwrap();
         let binding = crate::ann::bind_ann_to_didx(&ann, &didx).unwrap();
         let tracked = TrackedSiteIndex::build(&didx, &ann, &binding);
