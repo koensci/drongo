@@ -31,7 +31,6 @@ smallvec = "1.13"
 thiserror = "2.0"
 
 # Dev dependencies
-proptest = "1.6"
 tempfile = "3.14"
 
 [profile.release]
