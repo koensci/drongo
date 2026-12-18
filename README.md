@@ -64,7 +64,7 @@ Drongo runs the full zero-BAM profiling stack (`-d` companion DB: fragments/pair
 3. **Built-In Forensic QC, Zero-Index `qc` & Companion `.gann v1` Databases (`qc`, `build-db`, `inspect-db`, `cohort-qc`)**
    - **Alignment-free, zero-index `drongo qc`:** screens raw FASTQ/FASTA or stdin streams (`-1`/`-2`/`--interleaved`) in `~1.0 s` and `~28 MB` RSS on 2M PE ATAC-seq without building a `.didx`, emitting `.qc.tsv`, `.fp_sites.tsv.gz`, `.fingerprint.tsv`, and `.microbial.tsv`.
    - **Zero-setup default QC:** automatically tracks 180 GRCh38 DepMap SNPs (1,057 cell lines), 8 *Mycoplasma* species, 6 lab/oncogenic viruses, and 17 PerturbAtlas vector cassettes (`--no-qc` to skip).
-   - **Full companion DB (`-d <.gann>`):** adds gnomAD common-BAF sites (broadening single-pass VerifyBamID `Contam_Alpha` and WASP ASCA/ASB), spike-in k-mers (*E. coli*, *S. cerevisiae*, *D. melanogaster*), and mouse PDX screening. Legacy `.lann` and `.sann` databases remain readable transparently.
+   - **Full companion DB (`-d <.gann>`):** adds gnomAD common-BAF sites (broadening single-pass reference-free `Contam_Alpha` contamination estimation and WASP ASCA/ASB), spike-in k-mers (*E. coli*, *S. cerevisiae*, *D. melanogaster*), and mouse PDX screening. Legacy `.lann` and `.sann` databases remain readable transparently.
    - **Cross-assay kinship (`cohort-qc`):** combines `.fp_sites.tsv.gz` and unified 2-line `.qc.tsv` outputs across Drongo, Loris, Spurfowl, and Langur into `.cohort_{qc,kinship,swaps}.tsv`.
 
 4. **Sex Dosage, 18-Locus STRs & DNA CNVs (`str-merge`)**

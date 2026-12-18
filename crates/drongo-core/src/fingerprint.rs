@@ -1,5 +1,7 @@
 //! Zero-BAM chromatin cell-line authentication (DepMap/CCLE), 2-line BIC-penalized
-//! cross-contamination mixture deconvolution, truncation-conditioned VerifyBamID `Contam_Alpha` MLE,
+//! cross-contamination mixture deconvolution, native pure-Rust truncation-conditioned
+//! reference-free `Contam_Alpha` MLE (analogous to the sequence-only likelihood model of
+//! VerifyBamID, with no BAM or external dependency),
 //! Xi/XTR-immune DNA sex dosage (`chrY` MSY X-degenerate + non-PAR `chrX` + `chrX` het-SNP rescue),
 //! standardized BGZF `.fp_sites.tsv.gz`, and 3-way cross-assay `cohort-qc` — powered by
 //! [`genomics_qc::fingerprint`], [`genomics_qc::cohort`], and [`genomics_qc::sex`].
@@ -989,7 +991,7 @@ pub fn authenticate_panel_with_sex<P: FingerprintPanel>(
 ) -> SampleFingerprintReport {
     let fp_counts = tracked.project_fp_site_counts(site_counts);
     // When using a compact FP panel (e.g., 180-SNP `.gann`/`.lann`) on sparse chromatin peaks,
-    // broaden VerifyBamID `Contam_Alpha` MLE across all tracked autosomal common-BAF gnomAD SNPs (`dp >= 10`).
+    // broaden reference-free `Contam_Alpha` MLE across all tracked autosomal common-BAF gnomAD SNPs (`dp >= 10`).
     let contam_min_dp = cfg.min_hom_dp.max(10);
     let mut contam_sites: Vec<(f32, SiteCounts)> = Vec::new();
     if tracked.num_sites > tracked.num_fp_sites {

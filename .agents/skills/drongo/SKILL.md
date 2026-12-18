@@ -71,7 +71,7 @@ drongo inspect-index -x grch38.didx --verify-crc
 
 ## 2. Optional: Build & Inspect a Shared `.gann v1` DB (`build-db`, `inspect-db`)
 
-`drongo profile` runs **zero-setup built-in QC by default** (180 GRCh38 DepMap SNPs × 1,057 cell lines, 8 *Mycoplasma* species, 6 viruses, and 17 PerturbAtlas vector cassettes). Build a canonical `.gann v1` (`GENANN01`) DB when you also want full gnomAD common-BAF sites (broadened single-pass VerifyBamID `Contam_Alpha` & WASP ASCA/ASB), k-mer spike-ins, or *Mus musculus* PDX screening. Legacy `.lann` and `.sann` DBs remain readable transparently.
+`drongo profile` runs **zero-setup built-in QC by default** (180 GRCh38 DepMap SNPs × 1,057 cell lines, 8 *Mycoplasma* species, 6 viruses, and 17 PerturbAtlas vector cassettes). Build a canonical `.gann v1` (`GENANN01`) DB when you also want full gnomAD common-BAF sites (broadened single-pass reference-free `Contam_Alpha` & WASP ASCA/ASB), k-mer spike-ins, or *Mus musculus* PDX screening. Legacy `.lann` and `.sann` DBs remain readable transparently.
 
 ```bash
 drongo build-db \
@@ -192,7 +192,7 @@ drongo compare \
 | `<prefix>.pairs.gz` | Coordinate-sorted, `±wobble`-deduped 4DN v1.0.0 BGZF contact pairs (optional `allele1`/`allele2` columns). |
 | `<prefix>.trans_hubs.tsv` | `2×2 Mb` inter-chromosomal translocation candidates (`Translocation_Candidate`) and `ecDNA_TransHub` calls. |
 | `<prefix>.bw` / `.bedGraph.gz` | UCSC BigWig v4 / BGZF coverage tracks (raw, CPM, or `10_000 / Unique_SpikeIn_Reads` spike-in scaled). |
-| `<prefix>.fp_sites.tsv.gz` & `.fingerprint.tsv` | Standardized SAMv1 BGZF `Chrom\tPos\tGT\tVAF\tDP` (bare-chrom normalized for cross-tool kinship) and ranked DepMap/CCLE matches, 2-line mixture, VerifyBamID `Contam_Alpha`, and DNA sex dosage. |
+| `<prefix>.fp_sites.tsv.gz` & `.fingerprint.tsv` | Standardized SAMv1 BGZF `Chrom\tPos\tGT\tVAF\tDP` (bare-chrom normalized for cross-tool kinship) and ranked DepMap/CCLE matches, 2-line mixture, reference-free contamination `Contam_Alpha`, and DNA sex dosage. |
 | `<prefix>.microbial.tsv` | Spike-ins, *Mycoplasma* (genome-breadth rRNA guard), oncogenic/lab viruses, cross-species, and 17 PerturbAtlas cassettes (`>= 1.0 RPM` index-hopping guard). |
 | `<prefix>.str.tsv` | 18-locus forensic STRs (`AMEL` + 17 ATCC/CODIS loci) with repeat-count histograms and microvariants. |
 | `<prefix>.cnv.{arms,segments,amplicons}.tsv` | 39 autosomal arms, 7-state Beta-Binomial Viterbi HMM segments/cnLOH, and 25 kb `Focal_HomDel` / `Putative_ecDNA` calls. |
