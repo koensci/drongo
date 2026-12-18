@@ -16,7 +16,7 @@ Drongo processes ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C, Micro-C, HiChIP, an
 
 ## Overview
 
-Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.3.3** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **11–25× less dirty RAM** than `chromap`:
+Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.3.4** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **11–25× less dirty RAM** than `chromap`:
 
 - **Analysis-ready outputs:** coordinate-sorted BGZF `.fragments.bed.gz`, 4DN `.pairs.gz`, and optional CPM- or spike-in-normalized `.bedGraph.gz` / BigWig v4 `.bw` tracks.
 - **Zero-setup forensic QC (on by default + standalone `drongo qc`):** built-in DepMap/CCLE cell-line authentication (180 GRCh38 SNPs × 1,042 lines), 8 *Mycoplasma* species, 6 oncogenic/lab viruses, and 17 PerturbAtlas vector cassettes—no external database required (`--no-qc` to disable; `-d <.gann>` for the full gnomAD/spike-in panel). Run **`drongo qc`** for alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~1.0 s`, `~28 MB` RSS on 2M PE ATAC-seq).
@@ -125,6 +125,7 @@ drongo profile -t 16 \
 # 3. Optional: build & verify a shared .gann v1 DB for full gnomAD / spike-in / mouse QC
 drongo build-db \
   --fasta GRCh38.fa.gz \
+  --gtf gencode.v49.basic.annotation.gtf.gz \
   --gnomad gnomad_snps.tsv.gz \
   --fp-snps fp_snps.tsv \
   --cell-lines-gt depmap_gt.tsv.gz \

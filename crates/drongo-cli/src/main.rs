@@ -192,6 +192,9 @@ enum Commands {
         /// Optional human reference FASTA for human k-mer subtraction (automatically skips chrEBV).
         #[arg(long = "fasta")]
         fasta: Option<PathBuf>,
+        /// Optional human GTF2.2 annotation (plain or `.gtf.gz`) paired with `--fasta` to subtract spliced human exon-exon junction and 1-bp exonic k-mers from the microbial/cross-species panel.
+        #[arg(long = "gtf")]
+        gtf: Option<PathBuf>,
         /// Optional gnomAD population SNP TSV/VCF (plain or `.gz`).
         #[arg(long = "gnomad")]
         gnomad: Option<PathBuf>,
@@ -627,6 +630,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
         Commands::BuildDb {
             out,
             fasta,
+            gtf,
             gnomad,
             fp_snps,
             cell_lines_gt,
@@ -638,6 +642,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             let t0 = Instant::now();
             let cfg = BuildGannConfig {
                 fasta_path: fasta,
+                gtf_path: gtf,
                 gnomad_path: gnomad,
                 fp_snps_path: fp_snps,
                 cell_lines_gt_path: cell_lines_gt,
@@ -904,6 +909,8 @@ mod tests {
             "build-db",
             "-o",
             "out.gann",
+            "--gtf",
+            "gencode.gtf.gz",
             "--cell-lines-gt",
             "gt.tsv",
             "--cell-lines-meta",
@@ -915,11 +922,13 @@ mod tests {
         assert_eq!(cli.threads, Some(8));
         match cli.command {
             Commands::BuildDb {
+                gtf,
                 cell_lines_gt,
                 cell_lines_meta,
                 microbial_stride_shift,
                 ..
             } => {
+                assert_eq!(gtf, Some(PathBuf::from("gencode.gtf.gz")));
                 assert_eq!(cell_lines_gt, Some(PathBuf::from("gt.tsv")));
                 assert_eq!(cell_lines_meta, Some(PathBuf::from("meta.csv")));
                 assert_eq!(microbial_stride_shift, 2);

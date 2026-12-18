@@ -19,7 +19,7 @@ description: >-
 
 # Drongo Zero-BAM Chromatin & 3D-Genome Workflow
 
-**Drongo** (`v0.3.3`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
+**Drongo** (`v0.3.4`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
 
 ## Scope & Tool Selection
 
@@ -42,7 +42,7 @@ Screen raw FASTQ/FASTA or stdin streams without a `.didx` index (`~1.0 s`, `~28 
 # Paired-end FASTQ (built-in DepMap + Mycoplasma/viral/vector panels used automatically)
 drongo qc -t 4 -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o results/SAMPLE_QC
 
-# Interleaved stdin from sracha with optional .gann DB override
+# Stdin from sracha with optional .gann DB override (always pass --split interleaved -Z to sracha even for SE; omit --interleaved on drongo for SE)
 sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progress \
   | drongo qc -t 4 -1 - --interleaved -d grch38.gann --sample-name RUN --max-reads 5000000 --assay auto --min-bq 20 -o results/RUN_QC
 ```
@@ -76,6 +76,7 @@ drongo inspect-index -x grch38.didx --verify-crc
 ```bash
 drongo build-db \
   --fasta GRCh38.fa.gz \
+  --gtf gencode.v49.basic.annotation.gtf.gz \
   --gnomad gnomad_snps.tsv.gz \
   --fp-snps fp_snps.tsv \
   --cell-lines-gt depmap_gt.tsv.gz \
