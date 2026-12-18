@@ -259,7 +259,6 @@ pub fn write_hic_qc_reports(out_prefix: &Path, rep: &HicQcReport) -> Result<()> 
     if let Some(tss) = rep.hichip_tss_enrichment {
         writeln!(w, "Anchor_1D_TSS_Enrichment\t{tss:.3}")?;
     }
-    writeln!(w, "Elapsed_Secs\t{:.2}", rep.elapsed_secs)?;
     w.flush()?;
 
     // Write log-binned `P(s)` contact-decay curve (`<prefix>.ps_curve.tsv`)

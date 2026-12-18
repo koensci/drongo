@@ -10,7 +10,7 @@ pub use genomics_anno::ann::{
     pack_microbial_entry, unpack_microbial_kmer, unpack_microbial_taxon, write_gann, write_lann,
     write_sann, AnnDbKind, AnnFormat, AnnSectionEntry, AnnSummary, CellLineGenotype,
     CellLineRecord, FpSnpRecord, GannBuffers, GannChromRecord, GannHeader, GannSectionTag,
-    GnomadSnpRecord, HotspotRecord, LannBuffers, LannChromRecord, LannHeader, LannSectionTag,
+    GnomadIndelRecord, GnomadSnpRecord, HotspotRecord, LannBuffers, LannChromRecord, LannHeader, LannSectionTag,
     MaskedRegionKind, MaskedRegionRecord, MicrobialCategory, MicrobialTaxonRecord, MmapAnn,
     PonSiteRecord, RediSiteRecord, SannBuffers, SannChromRecord, SannHeader, SannSectionTag,
     SpliceFlankRecord, StrRef, ANN_VERSION, CELLLINE_FLAG_MSI_HIGH, CELLLINE_SEX_MASK,

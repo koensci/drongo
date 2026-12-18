@@ -10,7 +10,7 @@ use crate::chromatin_qc::{
     find_internal_enriched_windows, load_peaks_bed, write_chromatin_qc_tsv, write_unified_qc_tsv,
     ChromatinQcReport, EnrichedWindow, InsertSizeQc,
 };
-use crate::cnv::{call_dna_cnv, write_cnv_reports, CnvConfig, CnvReport};
+use crate::cnv::{call_dna_cnv, is_haploid_chrx_sex, write_cnv_reports, CnvConfig, CnvReport};
 use crate::fingerprint::{
     authenticate_panel_with_sex, authenticate_sample, builtin_depmap_panel, infer_dna_sex,
     write_fingerprint_tsv, write_fp_sites_tsv_gz, write_fp_sites_tsv_gz_for_panel, AssayProfile,
@@ -1422,6 +1422,10 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
     };
 
     let cnv_report = if cfg.emit_cnv {
+        let cnv_cfg = CnvConfig {
+            chrx_haploid: Some(is_haploid_chrx_sex(sex_qc.inferred_sex)),
+            ..CnvConfig::default()
+        };
         let rep = call_dna_cnv(
             didx,
             &nuclear_frags,
@@ -1434,7 +1438,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
                 Some(&site_counts)
             },
             &circular_rf_pairs,
-            &CnvConfig::default(),
+            &cnv_cfg,
         );
         write_cnv_reports(&cfg.out_prefix, &rep)?;
         Some(rep)

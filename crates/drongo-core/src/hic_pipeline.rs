@@ -17,7 +17,9 @@ use crate::chromatin_qc::{
     find_internal_enriched_windows, load_peaks_bed, write_unified_qc_tsv, ChromatinQcReport,
     EnrichedWindow, InsertSizeQc,
 };
-use crate::cnv::{call_dna_cnv, call_dna_cnv_from_bins, write_cnv_reports, CnvConfig};
+use crate::cnv::{
+    call_dna_cnv, call_dna_cnv_from_bins, is_haploid_chrx_sex, write_cnv_reports, CnvConfig,
+};
 use crate::fingerprint::{
     authenticate_panel_with_sex, authenticate_sample_with_sex, builtin_depmap_panel,
     infer_dna_sex_from_100k_bins, write_fingerprint_tsv, write_fp_sites_tsv_gz,
@@ -41,8 +43,8 @@ use crate::tracks::{
 };
 use crate::variants::{
     call_accessible_variants, call_accessible_variants_with_streaming_dp,
-    collect_single_var_obs_with_buf, write_variant_outputs, VarObsEvent, VariantCallConfig,
-    VariantPileup, VariantTargetIndex,
+    collect_paired_var_obs_with_buf, collect_single_var_obs_with_buf, write_variant_outputs,
+    VarObsEvent, VariantCallConfig, VariantPileup, VariantTargetIndex,
 };
 use crate::{DrongoError, Result};
 use drongo_align::{
@@ -90,6 +92,100 @@ struct HicChunkResult {
     /// Primary-contact-indexed STR observations.
     str_events: Vec<HicStrEvent>,
     microbial_acc: MicrobialAccum,
+}
+
+/// Deduplicate overlapping tracked-SNP observations from both mates of a primary Hi-C contact,
+/// requiring allele agreement and ANDing `wasp_pass` so a WASP failure on either mate is honored.
+fn merge_hic_overlapping_site_events(
+    ev1s: &[SiteObsEvent],
+    ev2s: &[SiteObsEvent],
+    out: &mut Vec<SiteObsEvent>,
+) {
+    for ev1 in ev1s {
+        if let Some(ev2) = ev2s.iter().find(|e| e.site_idx == ev1.site_idx) {
+            if ev1.is_alt == ev2.is_alt {
+                let mut merged = *ev1;
+                merged.wasp_pass = ev1.wasp_pass && ev2.wasp_pass;
+                out.push(merged);
+            }
+        } else {
+            out.push(*ev1);
+        }
+    }
+    for ev2 in ev2s {
+        if !ev1s.iter().any(|e| e.site_idx == ev2.site_idx) {
+            out.push(*ev2);
+        }
+    }
+}
+
+/// Collect variant observations for both mates of a primary Hi-C contact, collapsing overlapping
+/// same-chromosome FR mates via [`collect_paired_var_obs_with_buf`] to prevent double-counting.
+#[allow(clippy::too_many_arguments)]
+fn collect_hic_pair_var_obs(
+    didx: &MmapDidx,
+    vt: &VariantTargetIndex<'_>,
+    contact_local_idx: u32,
+    sub_aln1: &drongo_align::ReadAlignment,
+    sub_s1: &[u8],
+    sub_q1: &[u8],
+    c1_is_chrm: bool,
+    sub_aln2: &drongo_align::ReadAlignment,
+    sub_s2: &[u8],
+    sub_q2: &[u8],
+    c2_is_chrm: bool,
+    var_ref_buf: &mut Vec<u8>,
+    out: &mut Vec<VarObsEvent>,
+) {
+    let ok1 = sub_aln1.mapq >= 20 && !c1_is_chrm;
+    let ok2 = sub_aln2.mapq >= 20 && !c2_is_chrm;
+    let same_chrom_overlap = ok1
+        && ok2
+        && sub_aln1.chrom_id == sub_aln2.chrom_id
+        && sub_aln1.pos_0based.max(sub_aln2.pos_0based)
+            < sub_aln1.end_0based().min(sub_aln2.end_0based());
+    if same_chrom_overlap {
+        collect_paired_var_obs_with_buf(
+            didx,
+            vt,
+            contact_local_idx,
+            sub_aln1,
+            sub_s1,
+            sub_q1,
+            sub_aln2,
+            sub_s2,
+            sub_q2,
+            sub_aln1.mapq.min(sub_aln2.mapq),
+            !sub_aln1.is_rc,
+            var_ref_buf,
+            out,
+        );
+    } else {
+        if ok1 {
+            collect_single_var_obs_with_buf(
+                didx,
+                vt,
+                contact_local_idx,
+                sub_aln1,
+                sub_s1,
+                sub_q1,
+                var_ref_buf,
+                out,
+            );
+        }
+        if ok2 {
+            collect_single_var_obs_with_buf(
+                didx,
+                vt,
+                contact_local_idx,
+                sub_aln2,
+                sub_s2,
+                sub_q2,
+                var_ref_buf,
+                out,
+            );
+        }
+    }
 }
 
 /// Fine-grained Rayon sub-chunk size so every 4-chunk wave produces 64 balanced tasks (saturating 16+ cores).
@@ -320,51 +416,31 @@ fn process_hic_subchunk(
                         }
                     }
                     if is_primary {
-                        // Avoid double-counting overlapping tracked SNPs on short FR pairs
-                        for ev1 in tmp_ev1.iter() {
-                            if let Some(ev2) = tmp_ev2.iter().find(|e| e.site_idx == ev1.site_idx) {
-                                if ev1.is_alt == ev2.is_alt {
-                                    res.site_events.push(*ev1);
-                                }
-                            } else {
-                                res.site_events.push(*ev1);
-                            }
-                        }
-                        for ev2 in tmp_ev2.iter() {
-                            if !tmp_ev1.iter().any(|e| e.site_idx == ev2.site_idx) {
-                                res.site_events.push(*ev2);
-                            }
-                        }
+                        // Avoid double-counting overlapping tracked SNPs on short FR pairs and
+                        // AND `wasp_pass` so a WASP failure on either mate is preserved.
+                        merge_hic_overlapping_site_events(tmp_ev1, tmp_ev2, &mut res.site_events);
                     }
                 }
 
-                // Accessible-region SNV/indel pileup (only on primary contact per read pair)
+                // Accessible-region SNV/indel pileup (only on primary contact per read pair;
+                // collapses overlapping short FR mates via paired overlap resolution).
                 if is_primary {
                     if let Some(vt) = var_target {
-                        if sub_aln1.mapq >= 20 && !c1.is_chrm() {
-                            collect_single_var_obs_with_buf(
-                                didx,
-                                vt,
-                                contact_local_idx,
-                                &sub_aln1,
-                                sub_s1,
-                                sub_q1,
-                                var_ref_buf,
-                                &mut res.var_events,
-                            );
-                        }
-                        if sub_aln2.mapq >= 20 && !c2.is_chrm() {
-                            collect_single_var_obs_with_buf(
-                                didx,
-                                vt,
-                                contact_local_idx,
-                                &sub_aln2,
-                                sub_s2,
-                                sub_q2,
-                                var_ref_buf,
-                                &mut res.var_events,
-                            );
-                        }
+                        collect_hic_pair_var_obs(
+                            didx,
+                            vt,
+                            contact_local_idx,
+                            &sub_aln1,
+                            sub_s1,
+                            sub_q1,
+                            c1.is_chrm(),
+                            &sub_aln2,
+                            sub_s2,
+                            sub_q2,
+                            c2.is_chrm(),
+                            var_ref_buf,
+                            &mut res.var_events,
+                        );
                     }
 
                     // 18-locus forensic STR profiling (PE stitching on short FR, single-segment otherwise)
@@ -1247,6 +1323,10 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
         } else {
             Some(site_counts.as_slice())
         };
+        let cnv_cfg = CnvConfig {
+            chrx_haploid: Some(is_haploid_chrx_sex(sex_qc.inferred_sex)),
+            ..CnvConfig::default()
+        };
         let rep = if cfg.assay == AssayPreset::HiChip {
             call_dna_cnv(
                 didx,
@@ -1256,7 +1336,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
                 tracked_opt.as_ref(),
                 sc_opt,
                 &[],
-                &CnvConfig::default(),
+                &cnv_cfg,
             )
         } else {
             call_dna_cnv_from_bins(
@@ -1269,7 +1349,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
                 tracked_opt.as_ref(),
                 sc_opt,
                 &[],
-                &CnvConfig::default(),
+                &cnv_cfg,
             )
         };
         write_cnv_reports(&cfg.out_prefix, &rep)?;
@@ -1692,5 +1772,140 @@ mod tests {
         assert!(PathBuf::from(format!("{}.bw", out_hc.display())).exists());
         assert!(PathBuf::from(format!("{}.pairs.gz", out_hc.display())).exists());
         assert!(PathBuf::from(format!("{}.fp_sites.tsv.gz", out_hc.display())).exists());
+    }
+
+    #[test]
+    fn test_hic_overlapping_fr_variant_dedup_and_wasp_pass_and() {
+        use drongo_align::{CigarOp, ReadAlignment};
+        use drongo_index::seq::revcomp;
+        use drongo_index::{build_didx_from_files, IndexBuildConfig, MmapDidx};
+        use std::io::Write;
+
+        // 1. Overlapping site_events merge MUST AND `wasp_pass` (true && false => false)
+        let ev1s = vec![
+            SiteObsEvent {
+                frag_local_idx: 0,
+                site_idx: 7,
+                is_alt: true,
+                is_rc: false,
+                wasp_pass: true,
+            },
+            SiteObsEvent {
+                frag_local_idx: 0,
+                site_idx: 8,
+                is_alt: false,
+                is_rc: false,
+                wasp_pass: true,
+            },
+        ];
+        let ev2s = vec![
+            SiteObsEvent {
+                frag_local_idx: 0,
+                site_idx: 7,
+                is_alt: true,
+                is_rc: true,
+                wasp_pass: false,
+            },
+            SiteObsEvent {
+                frag_local_idx: 0,
+                site_idx: 8,
+                is_alt: false,
+                is_rc: true,
+                wasp_pass: true,
+            },
+        ];
+        let mut merged = Vec::new();
+        merge_hic_overlapping_site_events(&ev1s, &ev2s, &mut merged);
+        assert_eq!(merged.len(), 2);
+        let s7 = merged.iter().find(|e| e.site_idx == 7).unwrap();
+        let s8 = merged.iter().find(|e| e.site_idx == 8).unwrap();
+        assert!(!s7.wasp_pass, "overlapping mate WASP failure must propagate via AND");
+        assert!(s8.wasp_pass);
+
+        // 2. Short FR overlapping Hi-C mates carrying the same SNV must emit ONE VarObsEvent (not 2!)
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("hic_ov.fa");
+        let didx_path = dir.path().join("hic_ov.didx");
+        let bases = *b"ACGT";
+        let mut st = 0xCAFE_1234_5678_ABCDu64;
+        let mut seq: Vec<u8> = (0..10_000)
+            .map(|_| {
+                st = mix64(st);
+                bases[(st & 3) as usize]
+            })
+            .collect();
+        seq[1_050] = b'A';
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        let icfg = IndexBuildConfig {
+            embed_grch38_metadata: false,
+            ..IndexBuildConfig::default()
+        };
+        build_didx_from_files(&fa_path, None, None, &didx_path, &icfg).unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+        let vt = VariantTargetIndex::build(&didx, None, None, None);
+
+        // R1 covers [1000..1100), R2 (rc) covers [1020..1120); both have A>G at pos 1050
+        let mut r1_seq = seq[1_000..1_100].to_vec();
+        r1_seq[50] = b'G';
+        let mut r2_genomic = seq[1_020..1_120].to_vec();
+        r2_genomic[30] = b'G';
+        let r2_seq = revcomp(&r2_genomic);
+        let q_hi = vec![b'I'; 100];
+        let aln1 = ReadAlignment {
+            chrom_id: 0,
+            pos_0based: 1_000,
+            ref_len: 100,
+            is_rc: false,
+            mapq: 60,
+            score: 194,
+            second_best_score: 0,
+            mismatches: 1,
+            indels: 0,
+            left_clip: 0,
+            right_clip: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(100)],
+        };
+        let aln2 = ReadAlignment {
+            chrom_id: 0,
+            pos_0based: 1_020,
+            ref_len: 100,
+            is_rc: true,
+            mapq: 60,
+            score: 194,
+            second_best_score: 0,
+            mismatches: 1,
+            indels: 0,
+            left_clip: 0,
+            right_clip: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(100)],
+        };
+        let mut ref_buf = Vec::new();
+        let mut out = Vec::new();
+        collect_hic_pair_var_obs(
+            &didx,
+            &vt,
+            0,
+            &aln1,
+            &r1_seq,
+            &q_hi,
+            false,
+            &aln2,
+            &r2_seq,
+            &q_hi,
+            false,
+            &mut ref_buf,
+            &mut out,
+        );
+        assert_eq!(
+            out.len(),
+            1,
+            "overlapping short FR Hi-C mates must collapse to 1 variant obs, got {out:?}"
+        );
+        assert_eq!(out[0].pos_0based, 1_050);
     }
 }

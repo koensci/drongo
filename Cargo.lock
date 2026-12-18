@@ -185,7 +185,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "drongo"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "clap",
  "drongo-align",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "drongo-align"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "drongo-index",
  "flate2",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "drongo-core"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "drongo-index"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -284,9 +284,9 @@ dependencies = [
 
 [[package]]
 name = "genomics-anno"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8e4139fac15c7de80cf72b9e30a237310d38cde4eb2eca800e28774a06c11a0"
+checksum = "7f18aa9728778183f1ed37782cb1043011ac0652e65c91720362116f2db812fc"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -300,9 +300,9 @@ dependencies = [
 
 [[package]]
 name = "genomics-core"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd6ddee69f1c56e04de3944011174363f372f49382fb8e7c6a5dedd608124593"
+checksum = "b80837cdd96ef5d6c5df7fc8526c9cc343a3e3e2800bafd4396a0b3765fd5146"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -317,9 +317,9 @@ dependencies = [
 
 [[package]]
 name = "genomics-qc"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d7e9a0f94ff9a81dec10cb7cfbec324603d7382d77b6c9e021cd540442caf7b"
+checksum = "8f9db823981820d9a7a9ee01c6237d8e430f5371a5fc831f1b9ef8614aa936eb"
 dependencies = [
  "bytemuck",
  "crc32fast",

@@ -526,6 +526,7 @@ pub fn compute_tss_enrichment(
 }
 
 /// Write rich chromatin QC summary (`<prefix>.chromatin_qc.tsv`).
+/// Omits wall-clock `Elapsed_Secs` so `.chromatin_qc.tsv` is 100% SHA-256 deterministic across `-t`.
 pub fn write_chromatin_qc_tsv(path: &Path, qc: &ChromatinQcReport) -> Result<()> {
     let f = File::create(path).map_err(|e| DrongoError::io_path(path, e))?;
     let mut w = BufWriter::new(f);
@@ -580,8 +581,7 @@ pub fn write_chromatin_qc_tsv(path: &Path, qc: &ChromatinQcReport) -> Result<()>
          CPM_Scale_Factor\t{:.6}\n\
          SpikeIn_Species\t{}\n\
          SpikeIn_Unique_Reads\t{}\n\
-         SpikeIn_Scale_Factor\t{}\n\
-         Elapsed_Secs\t{:.2}",
+         SpikeIn_Scale_Factor\t{}",
         qc.sample_name,
         qc.assay.as_str(),
         qc.total_read_pairs,
@@ -628,7 +628,6 @@ pub fn write_chromatin_qc_tsv(path: &Path, qc: &ChromatinQcReport) -> Result<()>
         qc.spikein_scale_factor
             .map(|v| format!("{v:.6}"))
             .unwrap_or_else(|| "NA".to_owned()),
-        qc.elapsed_secs,
     )?;
     w.flush()?;
     Ok(())

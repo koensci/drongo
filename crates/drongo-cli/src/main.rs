@@ -654,12 +654,13 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             };
             let stats = build_gann_from_files(&out, &cfg)?;
             println!(
-                "Built .gann v1 in {:.2}s: {} ({:.2} MB) | chroms={} gnomad={} fp_snps={} cell_lines={} taxa={} kmers={} (human_sub={})",
+                "Built .gann v1 in {:.2}s: {} ({:.2} MB) | chroms={} gnomad={} gnomad_indels={} fp_snps={} cell_lines={} taxa={} kmers={} (human_sub={})",
                 t0.elapsed().as_secs_f64(),
                 out.display(),
                 (stats.file_size_bytes as f64) / (1024.0 * 1024.0),
                 stats.num_chroms,
                 stats.num_gnomad_snps,
+                stats.num_gnomad_indels,
                 stats.num_fp_snps,
                 stats.num_cell_lines,
                 stats.num_microbial_taxa,
@@ -679,11 +680,12 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                 ann.verify_section_crcs()?;
             }
             println!(
-                "Annotation DB [{}] ({:.2} MB) | chroms={} gnomad={} fp_snps={} cell_lines={} taxa={} kmers={} (k={}, stride_shift={})",
+                "Annotation DB [{}] ({:.2} MB) | chroms={} gnomad={} gnomad_indels={} fp_snps={} cell_lines={} taxa={} kmers={} (k={}, stride_shift={})",
                 ann.format().as_str(),
                 (ann.file_size_bytes() as f64) / (1024.0 * 1024.0),
                 ann.chrom_names().len(),
                 ann.gnomad_snps().len(),
+                ann.gnomad_indels().len(),
                 ann.fp_snps().len(),
                 ann.cell_lines().len(),
                 ann.microbial_taxa().len(),

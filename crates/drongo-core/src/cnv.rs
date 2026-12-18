@@ -100,6 +100,12 @@ impl CnvState {
     }
 }
 
+/// Return `true` when `inferred_sex` indicates a haploid (`1N`) `chrX` baseline (e.g. `"XY"` / `"Male"`).
+#[inline]
+pub fn is_haploid_chrx_sex(inferred_sex: &str) -> bool {
+    matches!(inferred_sex, "XY" | "Male")
+}
+
 /// Configuration for DNA CNV / HomDel / ecDNA calling.
 #[derive(Clone, Debug)]
 pub struct CnvConfig {
@@ -119,6 +125,10 @@ pub struct CnvConfig {
     pub min_amplicon_flank_drop: f64,
     /// Overdispersion parameter `rho` for Beta-Binomial BAF emission.
     pub baf_rho: f64,
+    /// Whether `chrX` has a haploid (`1N`) baseline (e.g. male `XY` sample). When `Some(true)`,
+    /// `chrX` `log2R` is shifted by `+1.0` to align 1N baseline with neutral `0.0` so male `chrX`
+    /// is not falsely called as a whole-chromosome `HemDel`.
+    pub chrx_haploid: Option<bool>,
 }
 
 impl Default for CnvConfig {
@@ -133,6 +143,7 @@ impl Default for CnvConfig {
             min_amplicon_log2r: 2.0,
             min_amplicon_flank_drop: 1.5,
             baf_rho: 0.03,
+            chrx_haploid: None,
         }
     }
 }
@@ -342,8 +353,13 @@ struct WorkingBin {
     gc: f64,
     raw_count: f64,
     log2r: f64,
-    /// `(depth, major_count)` for het-informative SNPs falling in this bin.
+    /// `(depth, major_count)` for het-informative SNPs (`minor >= 2`, `0.05 <= AF <= 0.95`) in this bin.
     baf_snps: Vec<(u32, u32)>,
+    /// High-depth (`DP >= max(min_baf_dp, 12)`) common-BAF `HomAlt` SNPs (`AF > 0.95`) in this bin
+    /// for pure-LOH (`purity ~ 1.0`) het-depletion detection without triggering diploid FPs.
+    hom_alt_snps: u32,
+    /// Sum of `alt / dp` across `hom_alt_snps` in this bin (for pure-LOH `mean_baf` reporting).
+    hom_alt_baf_sum: f64,
 }
 
 fn median_f64(vals: &mut [f64]) -> f64 {
@@ -469,6 +485,27 @@ fn bin_emission_ll(
             baf_ll += m + ((l1 - m).exp() + (l2 - m).exp()).ln() - std::f64::consts::LN_2;
         }
         ll += baf_ll * scale;
+    }
+    // Pure-cnLOH / high-purity LOH evidence from common-BAF `HomAlt` vs balanced `Het` ratio.
+    // Normal diploid bins carry ~65% Het / ~35% HomAlt among non-Ref common SNPs, whereas
+    // pure LOH (purity ~ 1.0) converts every former Het to HomRef/HomAlt (`hom_alt` fraction -> ~1.0).
+    if bin.hom_alt_snps > 0 {
+        let balanced_het = bin
+            .baf_snps
+            .iter()
+            .filter(|&&(dp, maj)| (maj as f64 / dp.max(1) as f64) < 0.75)
+            .count() as f64;
+        let hom_cnt = bin.hom_alt_snps as f64;
+        let total = balanced_het + hom_cnt;
+        let scale = if total > 4.0 { 4.0 / total } else { 1.0 };
+        let purity_ramp = ((purity - 0.50) / 0.50).clamp(0.0, 1.0);
+        let p_hom: f64 = match state {
+            CnvState::CnLoh | CnvState::HemDel => 0.35 + 0.60 * purity_ramp,
+            CnvState::AmpHigh => 0.35 + 0.45 * purity_ramp,
+            CnvState::Gain21 => 0.35 + 0.15 * purity_ramp,
+            CnvState::Neutral | CnvState::BalGain22 | CnvState::HomDel => 0.35,
+        };
+        ll += scale * (balanced_het * (1.0 - p_hom).ln() + hom_cnt * p_hom.ln());
     }
     ll
 }
@@ -752,8 +789,11 @@ pub fn call_dna_cnv_from_bins(
         }
     }
 
-    // Collect informative het BAF SNPs per chromosome `(pos_0based, dp, major_count)`
+    // Collect informative het BAF SNPs `(pos_0based, dp, major_count)` AND high-depth common-BAF
+    // HomAlt SNPs `(pos_0based, dp, alt_count)` per chromosome for pure-cnLOH detection.
     let mut baf_by_chrom: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); n_chroms];
+    let mut hom_alt_by_chrom: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); n_chroms];
+    let min_hom_alt_dp = cfg.min_baf_dp.max(12);
     if let (Some(tr), Some(sc)) = (tracked, site_counts) {
         for cid in 0..n_chroms {
             if !chroms[cid].is_primary_nuclear() {
@@ -766,18 +806,19 @@ pub fn call_dna_cnv_from_bins(
                 if dp < cfg.min_baf_dp {
                     continue;
                 }
+                if builtin_masked_locus_label(canon, meta.pos_0based + 1).is_some() {
+                    continue;
+                }
                 let r = c.ref_total();
                 let a = c.alt_total();
                 let minor = r.min(a);
                 let major = r.max(a);
                 let af = a as f64 / dp as f64;
-                if minor < 2 || !(0.05..=0.95).contains(&af) {
-                    continue;
+                if minor >= 2 && (0.05..=0.95).contains(&af) {
+                    baf_by_chrom[cid].push((meta.pos_0based, dp, major));
+                } else if dp >= min_hom_alt_dp && af > 0.95 {
+                    hom_alt_by_chrom[cid].push((meta.pos_0based, dp, a));
                 }
-                if builtin_masked_locus_label(canon, meta.pos_0based + 1).is_some() {
-                    continue;
-                }
-                baf_by_chrom[cid].push((meta.pos_0based, dp, major));
             }
         }
     }
@@ -850,6 +891,14 @@ pub fn call_dna_cnv_from_bins(
                     .iter()
                     .map(|&(_, dp, maj)| (dp, maj))
                     .collect();
+                let ha_chr = &hom_alt_by_chrom[cid];
+                let ha_lo = ha_chr.partition_point(|&(p, _, _)| p < start);
+                let ha_hi = ha_chr.partition_point(|&(p, _, _)| p < end);
+                let hom_alt_snps = (ha_hi - ha_lo) as u32;
+                let hom_alt_baf_sum: f64 = ha_chr[ha_lo..ha_hi]
+                    .iter()
+                    .map(|&(_, dp, a)| a as f64 / dp.max(1) as f64)
+                    .sum();
                 working_bins.push(WorkingBin {
                     chrom_id: cid as u32,
                     start,
@@ -858,6 +907,8 @@ pub fn call_dna_cnv_from_bins(
                     raw_count: raw_sum / valid_n as f64,
                     log2r: 0.0,
                     baf_snps: snps,
+                    hom_alt_snps,
+                    hom_alt_baf_sum,
                 });
             }
             bi = end_bi;
@@ -880,6 +931,20 @@ pub fn call_dna_cnv_from_bins(
     }
 
     gc_normalize_bins(&mut working_bins, didx);
+    let chrx_is_haploid = cfg.chrx_haploid.unwrap_or(false);
+    if chrx_is_haploid {
+        // Align haploid 1N male `chrX` baseline (`log2R ~ -1.0`) to neutral `0.0` and suppress
+        // diploid BAF/HomAlt LOH emission on single-copy `chrX` so XY males do not emit a false
+        // whole-chromosome `HemDel` or `cnLOH`, while genuine chrX gains/deletions still call cleanly.
+        for b in &mut working_bins {
+            if chroms[b.chrom_id as usize].is_chrx() {
+                b.log2r = (b.log2r + 1.0).clamp(-4.0, 6.0);
+                b.baf_snps.clear();
+                b.hom_alt_snps = 0;
+                b.hom_alt_baf_sum = 0.0;
+            }
+        }
+    }
     let sigma = estimate_log2r_sigma(&working_bins, didx);
 
     // Pass 1 Viterbi -> joint (purity, ploidy) -> Pass 2 Viterbi
@@ -905,18 +970,34 @@ pub fn call_dna_cnv_from_bins(
         let mean_l2r = seg_bins.iter().map(|b| b.log2r).sum::<f64>() / seg_bins.len() as f64;
         let mut baf_sum = 0.0;
         let mut het_n = 0usize;
+        let mut hom_alt_n = 0usize;
+        let mut hom_alt_baf_sum = 0.0;
         for b in seg_bins {
             for &(dp, maj) in &b.baf_snps {
                 baf_sum += maj as f64 / dp.max(1) as f64;
                 het_n += 1;
             }
+            hom_alt_n += b.hom_alt_snps as usize;
+            hom_alt_baf_sum += b.hom_alt_baf_sum;
         }
         let mean_baf = if het_n > 0 {
             baf_sum / het_n as f64
+        } else if st == CnvState::CnLoh && hom_alt_n > 0 {
+            hom_alt_baf_sum / hom_alt_n as f64
         } else {
             f64::NAN
         };
-        let (maj_cn, min_cn) = st.total_cn();
+        let (total_cn, minor_cn) = if chrx_is_haploid && chroms[cid as usize].is_chrx() {
+            match st {
+                CnvState::HomDel | CnvState::HemDel => (0, 0),
+                CnvState::Neutral | CnvState::CnLoh => (1, 0),
+                CnvState::Gain21 | CnvState::BalGain22 => (2, 0),
+                CnvState::AmpHigh => (3, 0),
+            }
+        } else {
+            let (maj_cn, min_cn) = st.total_cn();
+            (maj_cn + min_cn, min_cn)
+        };
         segments.push(CnvSegmentCall {
             chrom: didx.get_str(chroms[cid as usize].name).to_owned(),
             start: seg_bins[0].start,
@@ -926,8 +1007,8 @@ pub fn call_dna_cnv_from_bins(
             mean_baf,
             het_snps: het_n,
             state: st,
-            total_cn: maj_cn + min_cn,
-            minor_cn: min_cn,
+            total_cn,
+            minor_cn,
         });
         i = j;
     }
@@ -973,6 +1054,8 @@ pub fn call_dna_cnv_from_bins(
             let med_l2r = median_f64(&mut l2rs);
             let mut baf_sum = 0.0;
             let mut het_n = 0usize;
+            let mut hom_alt_n = 0usize;
+            let mut hom_alt_baf_sum = 0.0;
             let mut state_counts = [0usize; 7];
             for &(b, st) in &sub {
                 state_counts[st as usize] += 1;
@@ -980,12 +1063,9 @@ pub fn call_dna_cnv_from_bins(
                     baf_sum += maj as f64 / dp.max(1) as f64;
                     het_n += 1;
                 }
+                hom_alt_n += b.hom_alt_snps as usize;
+                hom_alt_baf_sum += b.hom_alt_baf_sum;
             }
-            let mean_baf = if het_n > 0 {
-                baf_sum / het_n as f64
-            } else {
-                f64::NAN
-            };
             // Break exact ties in favor of Neutral (index 2) rather than arbitrary high-CN states
             let mut dom_idx = 2usize;
             let mut best_cnt = state_counts[2];
@@ -996,10 +1076,24 @@ pub fn call_dna_cnv_from_bins(
                 }
             }
             let dom_state = CnvState::ALL[dom_idx];
+            let total_nonref = het_n + hom_alt_n;
+            let pure_loh_arm = dom_state == CnvState::CnLoh
+                && hom_alt_n >= 10
+                && total_nonref > 0
+                && (hom_alt_n as f64 / total_nonref as f64) >= 0.88;
+            let mean_baf = if het_n > 0 {
+                baf_sum / het_n as f64
+            } else if pure_loh_arm {
+                hom_alt_baf_sum / hom_alt_n as f64
+            } else {
+                f64::NAN
+            };
             let est_cn = ((ploidy * 2.0_f64.powf(med_l2r) - 2.0 * (1.0 - purity)) / purity.max(0.2))
                 .clamp(0.0, 20.0);
             let altered = dom_state.is_altered()
-                && (med_l2r.abs() >= 0.25 || (dom_state == CnvState::CnLoh && het_n >= 5 && mean_baf >= 0.72));
+                && (med_l2r.abs() >= 0.25
+                    || (dom_state == CnvState::CnLoh && het_n >= 5 && mean_baf >= 0.72)
+                    || pure_loh_arm);
             let arm_label = if arm_suffix == "whole" {
                 canon.to_owned()
             } else {
@@ -1031,6 +1125,8 @@ pub fn call_dna_cnv_from_bins(
         &baf_by_chrom,
         circular_rf_pairs,
         offpeak_mode,
+        purity,
+        ploidy,
         cfg,
     );
 
@@ -1058,6 +1154,8 @@ fn call_focal_25kb_events(
     baf_by_chrom: &[Vec<(u32, u32, u32)>],
     circular_rf_pairs: &[CircularDiscordantPair],
     offpeak_mode: bool,
+    purity: f64,
+    ploidy: f64,
     cfg: &CnvConfig,
 ) -> (f64, Vec<FocalCnvCall>) {
     let chroms = didx.chroms();
@@ -1238,7 +1336,9 @@ fn call_focal_25kb_events(
                             continue;
                         }
 
-                        let est_cn = 2.0 * 2.0_f64.powf(mean_bg_l2r);
+                        let est_cn = ((ploidy * 2.0_f64.powf(mean_bg_l2r) - 2.0 * (1.0 - purity))
+                            / purity.max(0.2))
+                        .max(0.0);
                         let is_ecdna = est_cn >= 8.0
                             && (rf_circ >= 2
                                 || (mean_bg_l2r >= 3.0 && (het_n == 0 || mean_baf >= 0.75)));
@@ -1315,7 +1415,9 @@ fn call_focal_25kb_events(
                     if mean_bg_l2r <= -1.8 && mean_all_l2r <= -1.5 && flank_drop >= 1.2 {
                         let region_start = bins_25k[off + start_k].start;
                         let region_end = bins_25k[off + end_k - 1].end;
-                        let est_cn = (2.0 * 2.0_f64.powf(mean_bg_l2r)).clamp(0.0, 1.0);
+                        let est_cn = ((ploidy * 2.0_f64.powf(mean_bg_l2r) - 2.0 * (1.0 - purity))
+                            / purity.max(0.2))
+                        .clamp(0.0, 1.0);
                         events.push(FocalCnvCall {
                             chrom: cname.to_owned(),
                             start: region_start,
@@ -1660,10 +1762,214 @@ mod tests {
                 } else {
                     vec![(40, 20), (40, 21), (40, 20)]
                 },
+                hom_alt_snps: 0,
+                hom_alt_baf_sum: 0.0,
             })
             .collect();
         let (states, _) = run_viterbi(&cnloh_bins, 0.90, 2.0, 0.25, 0.03, 0.99);
         assert_eq!(states[1], CnvState::Neutral);
         assert_eq!(states[9], CnvState::CnLoh);
+    }
+
+    #[test]
+    fn test_cnv_male_chrx_neutral_pure_cnloh_and_purity_ploidy_focal_cn() {
+        use crate::ann::{bind_ann_to_didx, build_gann_from_files, drongo_build_gann_config, BuildGannConfig, MmapAnn};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("cnv_audit.fa");
+        let didx_path = dir.path().join("cnv_audit.didx");
+        let gnomad_path = dir.path().join("gnomad.tsv");
+        let gann_path = dir.path().join("cnv_audit.gann");
+
+        let make_seq = |seed: u64, len: usize| -> Vec<u8> {
+            let bases = *b"ACGT";
+            let mut st = seed;
+            (0..len)
+                .map(|_| {
+                    st = mix64(st);
+                    bases[(st & 3) as usize]
+                })
+                .collect()
+        };
+        let chr1_seq = make_seq(0x1111_2222_3333_4444u64, 1_000_000);
+        let chr2_seq = make_seq(0x5555_6666_7777_8888u64, 1_000_000);
+        let chrx_seq = make_seq(0x9999_AAAA_BBBB_CCCCu64, 1_000_000);
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            for (name, seq) in [("chr1", &chr1_seq), ("chr2", &chr2_seq), ("chrX", &chrx_seq)] {
+                writeln!(f, ">{name}").unwrap();
+                f.write_all(seq).unwrap();
+                writeln!(f).unwrap();
+            }
+        }
+        let icfg = IndexBuildConfig {
+            embed_grch38_metadata: false,
+            ..IndexBuildConfig::default()
+        };
+        build_didx_from_files(&fa_path, None, None, &didx_path, &icfg).unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+
+        // Populate 20 common-BAF SNPs across chr1 (diploid: 14 het + 6 HomAlt) and
+        // 20 common-BAF SNPs across chr2 (pure cnLOH: 0 het + 20 HomAlt with minor == 0!).
+        {
+            let mut gf = File::create(&gnomad_path).unwrap();
+            writeln!(gf, "Chrom\tPos\tRef\tAlt\tAF").unwrap();
+            for (cname, seq) in [("chr1", &chr1_seq), ("chr2", &chr2_seq)] {
+                for i in 0..20usize {
+                    let pos0 = 20_000 + i * 45_000;
+                    let r = seq[pos0] as char;
+                    let a = if r == 'A' { 'G' } else { 'A' };
+                    writeln!(gf, "{cname}\t{}\t{r}\t{a}\t0.30", pos0 + 1).unwrap();
+                }
+            }
+        }
+        let gcfg = BuildGannConfig {
+            fasta_path: Some(fa_path.clone()),
+            gnomad_path: Some(gnomad_path.clone()),
+            ..drongo_build_gann_config()
+        };
+        build_gann_from_files(&gann_path, &gcfg).unwrap();
+        let ann = MmapAnn::open(&gann_path).unwrap();
+        let binding = bind_ann_to_didx(&ann, &didx).unwrap();
+        let tracked = TrackedSiteIndex::build(&didx, &ann, &binding);
+
+        let mut site_counts = vec![TrackedSiteCounts::default(); tracked.num_sites];
+        // chr1 (cid 0): diploid mix -> 14 balanced hets (15/15) + 6 HomAlt (0/30)
+        for (idx, meta) in tracked.sites_on_chrom(0).iter().enumerate() {
+            let sc = &mut site_counts[meta.site_idx as usize];
+            if idx % 3 == 0 && idx < 18 {
+                sc.alt_fwd = 15;
+                sc.alt_rev = 15;
+            } else {
+                sc.ref_fwd = 8;
+                sc.ref_rev = 7;
+                sc.alt_fwd = 8;
+                sc.alt_rev = 7;
+            }
+        }
+        // chr2 (cid 1): pure cnLOH -> ALL 20 sites HomAlt with minor == 0 (0 ref, 30 alt)
+        for meta in tracked.sites_on_chrom(1) {
+            let sc = &mut site_counts[meta.site_idx as usize];
+            sc.ref_fwd = 0;
+            sc.ref_rev = 0;
+            sc.alt_fwd = 15;
+            sc.alt_rev = 15;
+        }
+
+        // Fragments: chr1 = 40/25kb (diploid 2N), chr2 = 40/25kb (neutral log2R, pure cnLOH),
+        // chrX = 20/25kb (haploid 1N male XY -> raw log2R ~ -1.0!)
+        let make_frag = |cid: u16, pos: u32| -> UniqueFragment {
+            UniqueFragment::new(cid, pos, pos + 150, 75, 75, 60, false, true, false)
+        };
+        let mut frags = Vec::new();
+        for cid in 0..3u16 {
+            let per_25k = if cid == 2 { 20u32 } else { 40u32 };
+            for b in 0..40u32 {
+                let bstart = b * 25_000;
+                for k in 0..per_25k {
+                    frags.push(make_frag(cid, bstart + 100 + ((k * 97) % 24_000)));
+                }
+            }
+        }
+
+        // 1. Male XY (`chrx_haploid: Some(true)`):
+        //    - chrX MUST be decoded as Neutral (total_cn = 1, minor_cn = 0), NOT HemDel!
+        //    - chr1 MUST stay Neutral (not falsely triggered by 6 diploid HomAlt SNPs)
+        //    - chr2 MUST be called as pure CnLoh (altered = true, mean_baf >= 0.95) despite minor == 0!
+        let male_cfg = CnvConfig {
+            chrx_haploid: Some(is_haploid_chrx_sex("XY")),
+            ..CnvConfig::default()
+        };
+        let rep_male = call_dna_cnv(
+            &didx,
+            &frags,
+            AssayPreset::Wgs,
+            &[],
+            Some(&tracked),
+            Some(&site_counts),
+            &[],
+            &male_cfg,
+        );
+        let chrx_segs: Vec<_> = rep_male.segments.iter().filter(|s| s.chrom == "chrX").collect();
+        assert!(!chrx_segs.is_empty());
+        assert!(
+            chrx_segs.iter().all(|s| s.state == CnvState::Neutral && s.total_cn == 1 && s.minor_cn == 0),
+            "male chrX must be Neutral (1N), got {chrx_segs:?}"
+        );
+
+        let chr1_arm = rep_male.arms.iter().find(|a| a.chrom == "chr1").unwrap();
+        assert_eq!(chr1_arm.state, CnvState::Neutral, "diploid chr1 must stay Neutral: {chr1_arm:?}");
+        assert!(!chr1_arm.altered);
+
+        let chr2_arm = rep_male.arms.iter().find(|a| a.chrom == "chr2").unwrap();
+        assert_eq!(chr2_arm.state, CnvState::CnLoh, "pure cnLOH chr2 must be called CnLoh: {chr2_arm:?}");
+        assert!(chr2_arm.altered);
+        assert!(chr2_arm.mean_baf >= 0.95);
+
+        // 2. Purity/ploidy-aware focal 25 kb `est_cn`:
+        //    On a 4x focal amplicon (`log2R = 2.0`), diploid `(1.0, 2.0)` yields `est_cn = 8.0`,
+        //    whereas triploid `(1.0, 3.0)` yields `est_cn = 12.0` (and impure `(0.5, 2.0)` yields `14.0`).
+        let bins_25k = didx.cnv_bins_25k();
+        let n_chroms = didx.chroms().len();
+        let mut chrom_25k_off = vec![(0usize, 0usize); n_chroms];
+        for (idx, b) in bins_25k.iter().enumerate() {
+            let cid = b.chrom_id as usize;
+            if chrom_25k_off[cid].1 == 0 {
+                chrom_25k_off[cid].0 = idx;
+            }
+            chrom_25k_off[cid].1 += 1;
+        }
+        let mut counts_25k = vec![40u32; bins_25k.len()];
+        // 4 bins (100 kb) on chr1 at 162 counts (`(162.5 / 40.5).log2() = 2.004 >= 2.0`)
+        let (off0, _) = chrom_25k_off[0];
+        for k in 10..14 {
+            counts_25k[off0 + k] = 162;
+        }
+        let empty_baf = vec![Vec::new(); n_chroms];
+        let (_, ev_dip) = call_focal_25kb_events(
+            &didx,
+            bins_25k,
+            &chrom_25k_off,
+            &counts_25k,
+            &counts_25k,
+            &empty_baf,
+            &[],
+            false,
+            1.0,
+            2.0,
+            &CnvConfig::default(),
+        );
+        let (_, ev_tri) = call_focal_25kb_events(
+            &didx,
+            bins_25k,
+            &chrom_25k_off,
+            &counts_25k,
+            &counts_25k,
+            &empty_baf,
+            &[],
+            false,
+            1.0,
+            3.0,
+            &CnvConfig::default(),
+        );
+        let (_, ev_imp) = call_focal_25kb_events(
+            &didx,
+            bins_25k,
+            &chrom_25k_off,
+            &counts_25k,
+            &counts_25k,
+            &empty_baf,
+            &[],
+            false,
+            0.5,
+            2.0,
+            &CnvConfig::default(),
+        );
+        assert_eq!(ev_dip.len(), 1);
+        assert_eq!(ev_tri.len(), 1);
+        assert_eq!(ev_imp.len(), 1);
+        assert!((ev_dip[0].est_cn - 8.0).abs() < 0.3, "diploid est_cn={}", ev_dip[0].est_cn);
+        assert!((ev_tri[0].est_cn - 12.0).abs() < 0.4, "triploid est_cn={}", ev_tri[0].est_cn);
+        assert!((ev_imp[0].est_cn - 14.0).abs() < 0.5, "impure est_cn={}", ev_imp[0].est_cn);
     }
 }

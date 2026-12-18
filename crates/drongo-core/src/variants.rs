@@ -60,23 +60,28 @@ pub struct HotspotMeta {
 }
 
 /// Fast read-only index of curated regulatory hotspots (from `.didx`) and optional
-/// ClinVar / CancerHotspots (from `.lann`/`.sann`) + optional pre-loaded `--peaks` filter.
-pub struct VariantTargetIndex {
+/// ClinVar / CancerHotspots / gnomAD AFs (from `.gann`/`.lann`/`.sann`) + optional pre-loaded `--peaks` filter.
+pub struct VariantTargetIndex<'a> {
     hotspots: FxHashMap<(u16, u32), HotspotMeta>,
     gnomad_af: FxHashMap<(u16, u32, u8), f32>,
+    /// Optional zero-copy mmap annotation DB for on-demand gnomAD indel AF queries (zero Pass-1 RAM).
+    ann: Option<&'a MmapAnn>,
+    /// Reverse chromosome map from `.didx` chrom_id -> annotation DB chrom_id.
+    didx_to_ann_chrom: Vec<Option<u32>>,
     /// Optional sorted `--peaks` windows per chromosome to bound de novo Pass-1 storage.
     pre_peaks: Option<Vec<Vec<(u32, u32)>>>,
 }
 
-impl VariantTargetIndex {
+impl<'a> VariantTargetIndex<'a> {
     pub fn build(
         didx: &MmapDidx,
-        ann: Option<&MmapAnn>,
+        ann: Option<&'a MmapAnn>,
         binding: Option<&AnnBinding>,
         external_peaks: Option<&[EnrichedWindow]>,
     ) -> Self {
         let mut hotspots: FxHashMap<(u16, u32), HotspotMeta> = FxHashMap::default();
         let mut gnomad_af: FxHashMap<(u16, u32, u8), f32> = FxHashMap::default();
+        let mut didx_to_ann_chrom: Vec<Option<u32>> = vec![None; didx.chroms().len()];
 
         // 1. Load built-in GRCh38 non-coding regulatory hotspots from `.didx`
         for h in didx.reg_hotspots() {
@@ -101,35 +106,57 @@ impl VariantTargetIndex {
             );
         }
 
-        // 2. Load ClinVar / CancerHotspots & gnomAD AFs from `.lann`/`.sann` if provided
-        if let (Some(ann), Some(bind)) = (ann, binding) {
-            for hs in ann.hotspots() {
-                if let Some(Some(cid)) = bind.ann_to_didx_chrom.get(hs.chrom_id as usize) {
-                    if hs.pos > 0 {
-                        let pos0 = hs.pos - 1;
-                        let g = ann.get_str(hs.gene_name);
-                        let lbl = ann.get_str(hs.label);
-                        let full = if lbl.is_empty() {
-                            format!("Hotspot:{g}")
-                        } else {
-                            format!("Hotspot:{g}_{lbl}")
-                        };
-                        hotspots
-                            .entry((*cid as u16, pos0))
-                            .or_insert_with(|| HotspotMeta {
-                                label: full,
-                                is_regulatory: false,
-                            });
+        // 2. Load ClinVar / CancerHotspots & gnomAD SNV AFs from `.gann`/`.lann`/`.sann` if provided
+        if let Some(ann) = ann {
+            if let Some(bind) = binding {
+                for (ann_cid, &didx_cid_opt) in bind.ann_to_didx_chrom.iter().enumerate() {
+                    if let Some(dcid) = didx_cid_opt {
+                        if (dcid as usize) < didx_to_ann_chrom.len() {
+                            didx_to_ann_chrom[dcid as usize].get_or_insert(ann_cid as u32);
+                        }
                     }
                 }
-            }
-            for g in ann.gnomad_snps() {
-                if let Some(Some(cid)) = bind.ann_to_didx_chrom.get(g.chrom_id as usize) {
-                    if g.pos > 0 {
-                        let a2 = base_to_2bit(g.alt_base());
-                        if a2 < 4 {
-                            gnomad_af.insert((*cid as u16, g.pos - 1, a2), g.af_popmax);
+                for hs in ann.hotspots() {
+                    if let Some(Some(cid)) = bind.ann_to_didx_chrom.get(hs.chrom_id as usize) {
+                        if hs.pos > 0 {
+                            let pos0 = hs.pos - 1;
+                            let g = ann.get_str(hs.gene_name);
+                            let lbl = ann.get_str(hs.label);
+                            let full = if lbl.is_empty() {
+                                format!("Hotspot:{g}")
+                            } else {
+                                format!("Hotspot:{g}_{lbl}")
+                            };
+                            hotspots
+                                .entry((*cid as u16, pos0))
+                                .or_insert_with(|| HotspotMeta {
+                                    label: full,
+                                    is_regulatory: false,
+                                });
                         }
+                    }
+                }
+                for g in ann.gnomad_snps() {
+                    if let Some(Some(cid)) = bind.ann_to_didx_chrom.get(g.chrom_id as usize) {
+                        if g.pos > 0 {
+                            let a2 = base_to_2bit(g.alt_base());
+                            if a2 < 4 {
+                                gnomad_af.insert((*cid as u16, g.pos - 1, a2), g.af_popmax);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut ann_canon: FxHashMap<&str, u32> = FxHashMap::default();
+                for (ann_cid, cn) in ann.chrom_canonical_names().iter().enumerate() {
+                    ann_canon.entry(cn.as_str()).or_insert(ann_cid as u32);
+                }
+                for (dcid, c) in didx.chroms().iter().enumerate() {
+                    if c.is_spikein() {
+                        continue;
+                    }
+                    if let Some(&ann_cid) = ann_canon.get(didx.get_str(c.canonical_name)) {
+                        didx_to_ann_chrom[dcid] = Some(ann_cid);
                     }
                 }
             }
@@ -163,6 +190,8 @@ impl VariantTargetIndex {
         Self {
             hotspots,
             gnomad_af,
+            ann,
+            didx_to_ann_chrom,
             pre_peaks,
         }
     }
@@ -175,6 +204,31 @@ impl VariantTargetIndex {
     #[inline]
     pub fn gnomad_af_at(&self, chrom_id: u16, pos_0based: u32, alt_2b: u8) -> Option<f32> {
         self.gnomad_af.get(&(chrom_id, pos_0based, alt_2b)).copied()
+    }
+
+    /// Query gnomAD population allele frequency (`af_popmax`) for a candidate indel / MNV directly
+    /// from the mmap'd `.gann` `GnomadIndels` section (zero Pass-1 RAM overhead).
+    ///
+    /// Returns `None` cleanly when no annotation DB is attached or the DB has no `GnomadIndels`
+    /// section (13-section `.gann`/`.lann`/`.sann` backward compatibility).
+    #[inline]
+    pub fn gnomad_indel_af_at(
+        &self,
+        chrom_id: u16,
+        pos_1based: u32,
+        ref_allele: &[u8],
+        alt_allele: &[u8],
+    ) -> Option<f32> {
+        let ann = self.ann?;
+        if ann.gnomad_indels().is_empty() {
+            return None;
+        }
+        let ann_cid = self
+            .didx_to_ann_chrom
+            .get(chrom_id as usize)
+            .copied()
+            .flatten()?;
+        ann.find_gnomad_variant_af(ann_cid, pos_1based, ref_allele, alt_allele)
     }
 
     #[inline]
@@ -473,8 +527,8 @@ pub fn collect_paired_var_obs_with_buf(
     // PE overlap resolution:
     // 1. If both R1 and R2 observed the exact same `(pos, kind)`, keep higher BQ (dedup).
     // 2. If R1 and R2 observed *conflicting* kinds at the same `pos`, discard both.
-    // 3. If a single-mate SNV falls inside the overlapping mate's span (`[mate_start, mate_end)`)
-    //    where the mate did NOT emit a matching SNV, the mate observed REF (discordant overlap) -> discard!
+    // 3. If a single-mate SNV or indel falls strictly inside the overlapping mate's span where
+    //    the overlapping mate did NOT emit a matching call (i.e. observed REF), discard!
     let r1_s = r1.pos_0based;
     let r1_e = r1.end_0based();
     let r2_s = r2.pos_0based;
@@ -508,14 +562,24 @@ pub fn collect_paired_var_obs_with_buf(
         }
         if has_overlap {
             for (rel, ev) in out[start_len..].iter().enumerate() {
-                if keep[rel]
-                    && !matched[rel]
-                    && matches!(ev.kind, VarObsKind::Snv { .. })
-                    && ev.pos_0based >= ov_start
-                    && ev.pos_0based < ov_end
-                {
-                    // Overlapping mate disagreed (observed REF or low-Q) -> discard discordant SNV
-                    keep[rel] = false;
+                if keep[rel] && !matched[rel] {
+                    let discordant = match ev.kind {
+                        VarObsKind::Snv { .. } => {
+                            ev.pos_0based >= ov_start && ev.pos_0based < ov_end
+                        }
+                        VarObsKind::Ins(_) => {
+                            // Require overlapping mate to span both bases flanking the insertion breakpoint
+                            ev.pos_0based >= ov_start && ev.pos_0based.saturating_add(1) < ov_end
+                        }
+                        VarObsKind::Del(dlen) => {
+                            // Require overlapping mate to span anchor + entire deleted span + trailing base
+                            ev.pos_0based >= ov_start
+                                && ev.pos_0based.saturating_add(1 + dlen as u32) < ov_end
+                        }
+                    };
+                    if discordant {
+                        keep[rel] = false;
+                    }
                 }
             }
         }
@@ -894,24 +958,36 @@ fn is_blacklisted(pos0: u32, bl: &[IntervalRecord]) -> bool {
     idx < bl.len() && bl[idx].start <= pos0
 }
 
+/// Return the length of the longest homopolymer run touching/adjacent to the indel anchor
+/// (`[pos0 - 2, pos0 + 2]`), avoiding false flags from unrelated homopolymers further away.
 #[inline]
 fn homopolymer_len_around(didx: &MmapDidx, chrom_id: u32, pos0: u32) -> usize {
     let clen = didx.chroms()[chrom_id as usize].length;
-    let s = pos0.saturating_sub(15);
-    let e = (pos0 + 16).min(clen);
+    let s = pos0.saturating_sub(20);
+    let e = (pos0 + 21).min(clen);
     let mut buf = Vec::new();
     didx.unpack_chrom_seq_into(chrom_id, s, e.saturating_sub(s) as usize, &mut buf);
+    let local_lo = pos0.saturating_sub(2);
+    let local_hi = pos0.saturating_add(2);
     let mut best = 1usize;
-    let mut run = 1usize;
-    for w in buf.windows(2) {
-        if w[0] == w[1] && w[0] != b'N' {
-            run += 1;
-            if run > best {
-                best = run;
-            }
-        } else {
-            run = 1;
+    let mut i = 0usize;
+    while i < buf.len() {
+        let base = buf[i];
+        let mut j = i + 1;
+        while j < buf.len() && buf[j] == base {
+            j += 1;
         }
+        if base != b'N' {
+            let g_start = s + i as u32;
+            let g_end = s + j as u32; // half-open [g_start, g_end)
+            if g_start <= local_hi && g_end > local_lo {
+                let run_len = j - i;
+                if run_len > best {
+                    best = run_len;
+                }
+            }
+        }
+        i = j;
     }
     best
 }
@@ -1221,12 +1297,19 @@ fn call_accessible_variants_inner(
                     ref_tmp.clear();
                     didx.unpack_chrom_seq_into(cid as u32, pos0, 1, &mut ref_tmp);
                     let anchor = ref_tmp.first().copied().unwrap_or(b'N');
+                    let ref_s = (anchor as char).to_string();
                     let mut alt_s = String::with_capacity(1 + seq.len());
                     alt_s.push(anchor as char);
                     for &b in seq {
                         alt_s.push(b as char);
                     }
-                    (obs, (anchor as char).to_string(), alt_s, "INS", None)
+                    let gmaf = target_idx.gnomad_indel_af_at(
+                        cid as u16,
+                        pos0 + 1,
+                        ref_s.as_bytes(),
+                        alt_s.as_bytes(),
+                    );
+                    (obs, ref_s, alt_s, "INS", gmaf)
                 }
                 RawCand::Del { len, obs, .. } => {
                     ref_tmp.clear();
@@ -1239,7 +1322,14 @@ fn call_accessible_variants_inner(
                     );
                     let anchor = ref_tmp.first().copied().unwrap_or(b'N');
                     let ref_s: String = ref_tmp.iter().map(|&b| b as char).collect();
-                    (obs, ref_s, (anchor as char).to_string(), "DEL", None)
+                    let alt_s = (anchor as char).to_string();
+                    let gmaf = target_idx.gnomad_indel_af_at(
+                        cid as u16,
+                        pos0 + 1,
+                        ref_s.as_bytes(),
+                        alt_s.as_bytes(),
+                    );
+                    (obs, ref_s, alt_s, "DEL", gmaf)
                 }
             };
 
@@ -1679,5 +1769,322 @@ mod tests {
         // Fisher exact sanity check
         assert!(fisher_exact_2x2(20, 0, 0, 20) < 1e-8);
         assert!((fisher_exact_2x2(10, 10, 10, 10) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_accessible_indel_gnomad_af_lookup_and_novel_none() {
+        use crate::ann::{bind_ann_to_didx, build_gann_from_files, drongo_build_gann_config, BuildGannConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("indel_gann.fa");
+        let didx_path = dir.path().join("indel_gann.didx");
+        let gnomad_path = dir.path().join("gnomad.tsv");
+        let gann_path = dir.path().join("indel_gann.gann");
+
+        // 30 kb synthetic chr5 with known anchor bases for 2 deletions + 2 insertions
+        let bases = *b"ACGT";
+        let mut st = 0x1357_2468_ABCD_EF99u64;
+        let mut chr5: Vec<u8> = (0..30_000)
+            .map(|_| {
+                st = mix64(st);
+                bases[(st & 3) as usize]
+            })
+            .collect();
+        // DEL1 (known gnomAD): 0-based 10_000 -> 1-based 10_001, REF="GTC", ALT="G"
+        chr5[10_000..10_003].copy_from_slice(b"GTC");
+        // DEL2 (novel): 0-based 10_200 -> 1-based 10_201, REF="CAG", ALT="C"
+        chr5[10_200..10_203].copy_from_slice(b"CAG");
+        // INS1 (known gnomAD): 0-based 10_400 -> 1-based 10_401, REF="A", ALT="ACG"
+        chr5[10_400] = b'A';
+        // INS2 (novel): 0-based 10_600 -> 1-based 10_601, REF="T", ALT="TGG"
+        chr5[10_600] = b'T';
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr5").unwrap();
+            f.write_all(&chr5).unwrap();
+            writeln!(f).unwrap();
+        }
+        // Build .didx
+        let icfg = IndexBuildConfig {
+            embed_grch38_metadata: false,
+            ..IndexBuildConfig::default()
+        };
+        build_didx_from_files(&fa_path, None, None, &didx_path, &icfg).unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+
+        // Build .gann with gnomAD DEL1 (AF=0.12345) and INS1 (AF=0.04500)
+        {
+            let mut gf = File::create(&gnomad_path).unwrap();
+            writeln!(gf, "Chrom\tPos\tRef\tAlt\tAF").unwrap();
+            writeln!(gf, "chr5\t10001\tGTC\tG\t0.12345").unwrap();
+            writeln!(gf, "chr5\t10401\tA\tACG\t0.04500").unwrap();
+        }
+        let gcfg = BuildGannConfig {
+            fasta_path: Some(fa_path.clone()),
+            gnomad_path: Some(gnomad_path.clone()),
+            ..drongo_build_gann_config()
+        };
+        let stats = build_gann_from_files(&gann_path, &gcfg).unwrap();
+        assert_eq!(stats.num_gnomad_indels, 2);
+
+        let ann = MmapAnn::open(&gann_path).unwrap();
+        assert_eq!(ann.gnomad_indels().len(), 2);
+        let binding = bind_ann_to_didx(&ann, &didx).unwrap();
+        let target_idx = VariantTargetIndex::build(&didx, Some(&ann), Some(&binding), None);
+
+        let windows = vec![EnrichedWindow {
+            chrom_id: 0,
+            start: 9_900,
+            end: 10_800,
+        }];
+        let mut frags = Vec::new();
+        for &center in &[10_000u32, 10_200, 10_400, 10_600] {
+            for k in 0..30u32 {
+                let s = center - 50 + (k % 15);
+                frags.push(UniqueFragment::new(0, s, s + 120, 75, 75, 60, false, true, false));
+            }
+        }
+        frags.sort_unstable_by_key(|f| (f.chrom_id, f.start, f.end));
+
+        let mut pileup = VariantPileup::new();
+        for &(pos0, ref kind) in &[
+            (10_000u32, VarObsKind::Del(2)),
+            (10_200u32, VarObsKind::Del(2)),
+            (10_400u32, VarObsKind::Ins(b"CG".to_vec())),
+            (10_600u32, VarObsKind::Ins(b"GG".to_vec())),
+        ] {
+            for k in 0..12u32 {
+                let ev = VarObsEvent {
+                    frag_local_idx: k,
+                    chrom_id: 0,
+                    pos_0based: pos0,
+                    kind: kind.clone(),
+                    bq: 35,
+                    end_dist: 30,
+                    mapq: 60,
+                    is_rc: k % 2 == 1,
+                    is_f1r2: k % 2 == 0,
+                };
+                pileup.observe(&ev, pos0 - 50 + k * 3, false);
+            }
+        }
+        pileup.drop_singletons();
+
+        let calls = call_accessible_variants(
+            &didx,
+            &pileup,
+            &target_idx,
+            &frags,
+            &windows,
+            "InternalWindow",
+            &VariantCallConfig::default(),
+        );
+        assert_eq!(calls.len(), 4);
+
+        let del_known = calls.iter().find(|c| c.pos_1based == 10_001).unwrap();
+        assert_eq!(del_known.var_type, "DEL");
+        assert_eq!(del_known.ref_allele, "GTC");
+        assert_eq!(del_known.alt_allele, "G");
+        assert!(
+            (del_known.gnomad_af.expect("expected gnomAD DEL AF") - 0.12345).abs() < 1e-5,
+            "unexpected AF: {:?}",
+            del_known.gnomad_af
+        );
+
+        let del_novel = calls.iter().find(|c| c.pos_1based == 10_201).unwrap();
+        assert_eq!(del_novel.var_type, "DEL");
+        assert_eq!(del_novel.gnomad_af, None);
+
+        let ins_known = calls.iter().find(|c| c.pos_1based == 10_401).unwrap();
+        assert_eq!(ins_known.var_type, "INS");
+        assert_eq!(ins_known.ref_allele, "A");
+        assert_eq!(ins_known.alt_allele, "ACG");
+        assert!(
+            (ins_known.gnomad_af.expect("expected gnomAD INS AF") - 0.04500).abs() < 1e-5,
+            "unexpected AF: {:?}",
+            ins_known.gnomad_af
+        );
+
+        let ins_novel = calls.iter().find(|c| c.pos_1based == 10_601).unwrap();
+        assert_eq!(ins_novel.var_type, "INS");
+        assert_eq!(ins_novel.gnomad_af, None);
+
+        // Confirm VCF INFO/GNOMAD_AF tag emitted for gnomAD indels and absent for novel indels
+        let out_prefix = dir.path().join("indel_out");
+        write_variant_outputs(&out_prefix, "S1", &didx, &calls).unwrap();
+        let vcf_path = Path::new(&format!("{}.variants.vcf.gz", out_prefix.display())).to_path_buf();
+        let mut vcf_txt = String::new();
+        MultiGzDecoder::new(File::open(&vcf_path).unwrap())
+            .read_to_string(&mut vcf_txt)
+            .unwrap();
+        assert!(vcf_txt.contains("chr5\t10001\t.\tGTC\tG\t"));
+        assert!(vcf_txt.contains("GNOMAD_AF=0.12345"));
+        assert!(vcf_txt.contains("GNOMAD_AF=0.04500"));
+        let novel_line = vcf_txt
+            .lines()
+            .find(|l| l.starts_with("chr5\t10201\t"))
+            .unwrap();
+        assert!(!novel_line.contains("GNOMAD_AF="));
+
+        // Confirm `ann = None` cleanly leaves all indel gnomad_af as None
+        let no_ann_target = VariantTargetIndex::build(&didx, None, None, None);
+        let calls_no_ann = call_accessible_variants(
+            &didx,
+            &pileup,
+            &no_ann_target,
+            &frags,
+            &windows,
+            "InternalWindow",
+            &VariantCallConfig::default(),
+        );
+        assert!(calls_no_ann.iter().all(|c| c.gnomad_af.is_none()));
+    }
+
+    #[test]
+    fn test_pe_overlap_discordant_indel_rejected_and_local_homopolymer_scope() {
+        use drongo_index::seq::revcomp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("var_audit.fa");
+        let didx_path = dir.path().join("var_audit.didx");
+
+        let bases = *b"ACGT";
+        let mut st = 0xF00D_CAFE_9876_5432u64;
+        let mut seq: Vec<u8> = (0..10_000)
+            .map(|_| {
+                st = mix64(st);
+                bases[(st & 3) as usize]
+            })
+            .collect();
+        // Locus A (pos 2_000): adjacent 10-bp poly-A homopolymer right at pos 2_001..2_011
+        seq[2_000] = b'G';
+        seq[2_001..2_011].copy_from_slice(b"AAAAAAAAAA");
+        // Locus B (pos 3_000): clean non-homopolymer around 2_995..3_008, unrelated 10-bp poly-T at 3_008..3_018
+        seq[2_995..3_008].copy_from_slice(b"ACGTACGTACGTA");
+        seq[3_008..3_018].copy_from_slice(b"TTTTTTTTTT");
+        // Locus C (pos 4_050): non-repetitive sequence for discordant/concordant PE DEL test
+        seq[4_040..4_065].copy_from_slice(b"ACGTCGATGCTAGCTAGCATCGATC");
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        let icfg = IndexBuildConfig {
+            embed_grch38_metadata: false,
+            ..IndexBuildConfig::default()
+        };
+        build_didx_from_files(&fa_path, None, None, &didx_path, &icfg).unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+        let vt = VariantTargetIndex::build(&didx, None, None, None);
+
+        // 1. Anchor-local homopolymer check:
+        assert_eq!(
+            homopolymer_len_around(&didx, 0, 2_000),
+            10,
+            "adjacent 10-bp poly-A must be detected"
+        );
+        assert!(
+            homopolymer_len_around(&didx, 0, 3_000) < 8,
+            "distant poly-T 8 bp away must NOT flag pos 3_000 (got {})",
+            homopolymer_len_around(&didx, 0, 3_000)
+        );
+
+        // 2. Discordant single-mate DEL inside overlapping R1/R2 span MUST be rejected:
+        //    R1 [4000..4102) has a 2-bp deletion at pos 4050..4052 (CIGAR 50M2D50M)
+        //    R2 [4020..4120) cleanly covers [4020..4120) as REF (100M, 0 indels)
+        let mut r1_del_seq = Vec::with_capacity(100);
+        r1_del_seq.extend_from_slice(&seq[4_000..4_050]);
+        r1_del_seq.extend_from_slice(&seq[4_052..4_102]);
+        let r2_ref_seq = revcomp(&seq[4_020..4_120]);
+        let q_hi = vec![b'I'; 100];
+        let r1_del_aln = ReadAlignment {
+            chrom_id: 0,
+            pos_0based: 4_000,
+            ref_len: 102,
+            is_rc: false,
+            mapq: 60,
+            score: 190,
+            second_best_score: 0,
+            mismatches: 0,
+            indels: 1,
+            left_clip: 0,
+            right_clip: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(50), CigarOp::Del(2), CigarOp::Match(50)],
+        };
+        let r2_ref_aln = ReadAlignment {
+            chrom_id: 0,
+            pos_0based: 4_020,
+            ref_len: 100,
+            is_rc: true,
+            mapq: 60,
+            score: 200,
+            second_best_score: 0,
+            mismatches: 0,
+            indels: 0,
+            left_clip: 0,
+            right_clip: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(100)],
+        };
+        let mut out_disc = Vec::new();
+        collect_paired_var_obs(
+            &didx,
+            &vt,
+            0,
+            &r1_del_aln,
+            &r1_del_seq,
+            &q_hi,
+            &r2_ref_aln,
+            &r2_ref_seq,
+            &q_hi,
+            60,
+            true,
+            &mut out_disc,
+        );
+        assert!(
+            out_disc.is_empty(),
+            "discordant single-mate DEL inside overlapping REF mate must be dropped, got {out_disc:?}"
+        );
+
+        // 3. Concordant DEL observed by BOTH overlapping mates MUST be kept once (deduped):
+        let mut r2_del_genomic = Vec::with_capacity(100);
+        r2_del_genomic.extend_from_slice(&seq[4_020..4_050]);
+        r2_del_genomic.extend_from_slice(&seq[4_052..4_122]);
+        let r2_del_seq = revcomp(&r2_del_genomic);
+        let r2_del_aln = ReadAlignment {
+            chrom_id: 0,
+            pos_0based: 4_020,
+            ref_len: 102,
+            is_rc: true,
+            mapq: 60,
+            score: 190,
+            second_best_score: 0,
+            mismatches: 0,
+            indels: 1,
+            left_clip: 0,
+            right_clip: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(30), CigarOp::Del(2), CigarOp::Match(70)],
+        };
+        let mut out_conc = Vec::new();
+        collect_paired_var_obs(
+            &didx,
+            &vt,
+            0,
+            &r1_del_aln,
+            &r1_del_seq,
+            &q_hi,
+            &r2_del_aln,
+            &r2_del_seq,
+            &q_hi,
+            60,
+            true,
+            &mut out_conc,
+        );
+        assert_eq!(
+            out_conc.len(),
+            1,
+            "concordant overlapping DEL must be kept once, got {out_conc:?}"
+        );
+        assert_eq!(out_conc[0].kind, VarObsKind::Del(2));
     }
 }
