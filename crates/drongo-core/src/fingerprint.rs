@@ -17,7 +17,7 @@ pub use genomics_qc::fastq_qc::{
 };
 pub use genomics_qc::fingerprint::{
     builtin_depmap_panel, classify_cohort_relationship, classify_compare_identity,
-    compute_cohort_pairwise_kinship, estimate_verifybamid_contam, read_fp_sites_tsv_gz,
+    compute_cohort_pairwise_kinship, estimate_ref_free_contam, read_fp_sites_tsv_gz,
     write_fingerprint_tsv, write_kinship_tsv, AssayProfile, CellLineInfo, CellLineMatch,
     FingerprintConfig, FingerprintPanel, FingerprintStatus, InMemoryFingerprintPanel, MixtureCall,
     MmapFpdb, OwnedFpPanel, PairwiseKinshipRow, RefFreeContamReport, SampleFingerprintReport,
@@ -369,7 +369,7 @@ impl TrackedSiteIndex {
     }
 
     /// Build a [`TrackedSiteIndex`] directly from an in-memory [`OwnedFpPanel`] (such as
-    /// [`builtin_depmap_panel`]'s embedded 180 GRCh38 DepMap/CCLE SNPs) mapped onto `.didx`
+    /// [`builtin_depmap_panel`]'s embedded 2,000 GRCh38 DepMap/CCLE SNPs) mapped onto `.didx`
     /// contigs by bare-canonical chromosome name.
     ///
     /// Cleanly produces `0` tracked sites on non-human or short synthetic contigs whose names or
